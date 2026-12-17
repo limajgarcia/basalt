@@ -23,8 +23,8 @@
 #if !defined(__aarch64__) && !defined(_M_ARM64)
 #error "ggml_cpu_dots_neon.c is the Arm64 build"
 #endif
-#if defined(__GNUC__) && !defined(__ARM_FEATURE_DOTPROD)
-#error "ggml_cpu_dots_neon.c needs the dot product (-march=armv8.2-a+dotprod)"
+#if defined(__GNUC__) && !defined(__ARM_FEATURE_DOTPROD) && !defined(BASALT_ARM64_NO_DOTPROD)
+#error "ggml_cpu_dots_neon.c needs the dot product (-march=armv8.2-a+dotprod) or BASALT_ARM64_NO_DOTPROD"
 #endif
 
 // half <-> float through fcvt, exact one way and round-to-nearest-even the other.  MSVC has no scalar half type.
@@ -69,7 +69,16 @@ static inline ggml_fp16_t neon_fp32_to_fp16(float f) {
 #define ggml_vld1q_s8_x4  vld1q_s8_x4
 #define ggml_vqtbl1q_s8   vqtbl1q_s8
 #define ggml_vqtbl1q_u8   vqtbl1q_u8
+#if defined(__ARM_FEATURE_DOTPROD) || (defined(_MSC_VER) && !defined(__clang__))
 #define ggml_vdotq_s32(a, b, c) vdotq_s32(a, b, c)
+#else
+static inline int32x4_t basalt_vdotq_s32_emu(int32x4_t acc, int8x16_t a, int8x16_t b) {
+    const int16x8_t p0 = vmull_s8(vget_low_s8(a), vget_low_s8(b));
+    const int16x8_t p1 = vmull_s8(vget_high_s8(a), vget_high_s8(b));
+    return vaddq_s32(acc, vpaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)));
+}
+#define ggml_vdotq_s32(a, b, c) basalt_vdotq_s32_emu(a, b, c)
+#endif
 
 void quantize_row_q8_K_ref(const float * GGML_RESTRICT x, block_q8_K * GGML_RESTRICT y, int64_t k);
 

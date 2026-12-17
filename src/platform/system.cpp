@@ -20,7 +20,9 @@
 #include <psapi.h>   // K32GetProcessMemoryInfo
 #else
 #include <fcntl.h>
+#if !defined(__ANDROID__) || __ANDROID_API__ >= 28
 #include <spawn.h>
+#endif
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -98,6 +100,34 @@ std::optional<std::string> capture_output(const std::vector<std::string>& argv, 
         close(pfd[1]);
         return std::nullopt;
     }
+    std::vector<std::string> args = argv;
+    std::vector<char*> av;
+    av.reserve(args.size() + 1);
+    for (std::string& s : args) av.push_back(s.data());
+    av.push_back(nullptr);
+
+    pid_t pid = -1;
+#if defined(__ANDROID__) && __ANDROID_API__ < 28
+    pid = ::fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        close(devnull);
+        return std::nullopt;
+    }
+    if (pid == 0) {
+        dup2(devnull, STDIN_FILENO);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(include_stderr ? pfd[1] : devnull, STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        close(devnull);
+        execvp(args[0].c_str(), av.data());
+        _exit(127);
+    }
+    close(pfd[1]);
+    close(devnull);
+#else
     posix_spawn_file_actions_t fa;
     if (posix_spawn_file_actions_init(&fa) != 0) {
         close(pfd[0]);
@@ -115,13 +145,6 @@ std::optional<std::string> capture_output(const std::vector<std::string>& argv, 
         return std::nullopt;
     }
 
-    std::vector<std::string> args = argv;
-    std::vector<char*> av;
-    av.reserve(args.size() + 1);
-    for (std::string& s : args) av.push_back(s.data());
-    av.push_back(nullptr);
-
-    pid_t pid = -1;
     const int err = posix_spawnp(&pid, args[0].c_str(), &fa, nullptr, av.data(), environ);
     (void) posix_spawn_file_actions_destroy(&fa);
     close(pfd[1]);
@@ -130,6 +153,7 @@ std::optional<std::string> capture_output(const std::vector<std::string>& argv, 
         close(pfd[0]);
         return std::nullopt;
     }
+#endif
 
     std::string out;
     char buf[4096];

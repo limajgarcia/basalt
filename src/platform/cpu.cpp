@@ -555,11 +555,17 @@ std::vector<std::vector<int>> cpu_l3_groups() {
 }
 
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
+#if defined(__ANDROID__)
+    (void) th;
+    (void) cpus;
+    return false;
+#else
     if (cpus.empty()) return false;
     cpu_set_t set;
     CPU_ZERO(&set);
     for (int c : cpus) CPU_SET(c, &set);
     return pthread_setaffinity_np(th.native_handle(), sizeof set, &set) == 0;
+#endif
 }
 
 bool lower_thread_priority() {

@@ -111,7 +111,11 @@ bool cpu_avx1_ok() {
 }
 
 bool cpu_neon_ok() {
+#if defined(BASALT_ARM64_NO_DOTPROD)
+    static const bool ok = platform::kArm64;
+#else
     static const bool ok = platform::kArm64 && platform::cpu_has_arm_dotprod();
+#endif
     return ok;
 }
 

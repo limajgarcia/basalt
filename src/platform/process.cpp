@@ -22,10 +22,14 @@
 #include <fcntl.h>   // _O_BINARY, _O_WRONLY, _O_RDONLY
 #include <io.h>      // _open_osfhandle, _read, _write, _close
 #else
+#if !defined(__ANDROID__)
 #include <execinfo.h>
+#endif
 #include <fcntl.h>
 #include <poll.h>
+#if !defined(__ANDROID__) || __ANDROID_API__ >= 28
 #include <spawn.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -537,9 +541,11 @@ void write_crash_backtrace() noexcept {
         b.putc('\n');
         write_crash_line(b);
     }
-#else
+#elif !defined(__ANDROID__)
     const int n = ::backtrace(frames, 24);
     if (n > 0) ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
+#else
+    (void) frames;
 #endif
 }
 
@@ -651,9 +657,11 @@ void install_crash_handler() {
     (void) SetUnhandledExceptionFilter(on_win_exception);
     (void) std::signal(SIGABRT, on_win_abort);
 #else
+#if !defined(__ANDROID__)
     // backtrace() loads its unwinder on first use, which allocates: do it now, not in the handler
     void* warm[1];
     (void) ::backtrace(warm, 1);
+#endif
     // a stack overflow of the calling thread faults with no stack left to run a handler on
     static char alt_stack[64 * 1024];
     stack_t ss{};
@@ -693,8 +701,17 @@ int spawn_and_wait(const std::vector<std::string>& argv) {
     std::vector<std::string> args = argv;
     std::vector<char*> av = c_argv(args);
     pid_t pid = -1;
+#if defined(__ANDROID__) && __ANDROID_API__ < 28
+    pid = ::fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        execvp(args[0].c_str(), av.data());
+        _exit(127);
+    }
+#else
     const int e = posix_spawnp(&pid, args[0].c_str(), nullptr, nullptr, av.data(), environ);
     if (e != 0) { errno = e; return -1; }
+#endif
     Child c;
     c.id = (int64_t) pid;
     return child_wait(c, -1);

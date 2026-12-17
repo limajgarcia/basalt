@@ -17,9 +17,14 @@ endfunction()
 # below are spelled from here so both configurations find the same sources.
 set(_basalt_arm64_root "${CMAKE_CURRENT_LIST_DIR}/..")
 
-# The NEON kernels use the Armv8.2 dot product (sdot), which GCC and Clang gate behind -march; MSVC has no switch.
+# The NEON kernels use the Armv8.2 dot product (sdot) by default; BASALT_ARM64_NO_DOTPROD builds for baseline
+# Armv8.0-A CPUs (e.g. Cortex-A73/A53 phones) using bit-identical NEON emulation of sdot.
+option(BASALT_ARM64_NO_DOTPROD "Build Arm64 NEON kernels for Armv8.0-A without dotprod (sdot)" OFF)
 if(MSVC)
   set(BASALT_NEON_FLAGS "")
+elseif(BASALT_ARM64_NO_DOTPROD)
+  set(BASALT_NEON_FLAGS "-march=armv8-a")
+  add_compile_definitions(BASALT_ARM64_NO_DOTPROD=1)
 else()
   set(BASALT_NEON_FLAGS "-march=armv8.2-a+dotprod")
 endif()
