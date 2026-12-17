@@ -102,6 +102,10 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         break;
     }
     case Flag::pool_workers: o.pool_workers = (int) v.number; o.pool_workers_given = true; break;
+    case Flag::remote_peer: o.remote_peers.push_back(text); break;
+    case Flag::remote_mode: o.remote_mode = text; break;
+    case Flag::remote_share: o.remote_share = (float) v.number; break;
+    case Flag::remote_timeout_ms: o.remote_timeout_ms = (int) v.number; break;
     case Flag::pool_affinity:
         o.pool_affinity_given = true;
         o.pool_affinity = text == "auto" ? basalt::kernels::cpu::PoolAffinity::Auto

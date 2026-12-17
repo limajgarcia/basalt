@@ -426,6 +426,10 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.expert_cache = o.expert_cache;
     lreq.resident_budget = o.resident_budget;
     lreq.pool_workers = o.pool_workers;
+    lreq.remote_peers = o.remote_peers;
+    lreq.remote_mode = o.remote_mode;
+    lreq.remote_share = o.remote_share;
+    lreq.remote_timeout_ms = o.remote_timeout_ms;
     lreq.pool_affinity = o.pool_affinity;
     lreq.pool_affinity_given = o.pool_affinity_given;
     lreq.peer_reserve_mib = o.peer_reserve_mib;

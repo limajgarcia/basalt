@@ -261,6 +261,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.peer_reserves_mib = tiers_.peer_reserves_mib;
     s.expert_cache = tiers_.expert_cache;
     s.resident_budget = tiers_.resident_budget;
+    s.remote_peers = tiers_.remote_peers;
+    s.remote_mode = tiers_.remote_mode;
+    s.remote_share = tiers_.remote_share;
+    s.remote_timeout_ms = tiers_.remote_timeout_ms;
     if (cards() == 1) {
         s.pool_workers = tiers_.pool_workers;
     } else {   // one CPU worker budget for the split: the machine's full count in ONE pool both tiers join

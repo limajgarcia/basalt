@@ -46,6 +46,10 @@ struct CommonOptions {
     /// CS-T `--resident-budget-gib N`: the resident mode with a RAM budget - the N GiB of experts the GPU cache does
     /// not hold that the expert profile ranks hottest are copied into RAM, the rest are read from the files in place
     /// (the GGUF shards when the model file has no experts section).  0 = the whole complement (--resident-experts).
+    std::vector<std::string> remote_peers;                  ///< --remote-peer HOST:PORT ... (repeatable): the remote expert peers
+    std::string remote_mode = "spill";                      ///< --remote-mode: spill or split
+    float remote_share = (float) model::flag_default::remote_share;   ///< --remote-share: split's share of a layer's CPU experts
+    int remote_timeout_ms = model::flag_default::remote_timeout_ms;   ///< --remote-timeout-ms: the peers' timeout (0: the client's default)
     uint64_t resident_budget = 0;
     /// Slots of VRAM-resident experts.  **0 = off, and off is the default.**  Switching the cache on moves work off the
     /// CPU pool (the model's hit kernel).

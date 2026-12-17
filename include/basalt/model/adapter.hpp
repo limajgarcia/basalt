@@ -104,6 +104,10 @@ struct LoadRequest {
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
+    std::vector<std::string> remote_peers;   ///< the remote expert peers (`host:port` each; empty: none)
+    std::string remote_mode = "spill";       ///< spill: the RAM's shortfall leaves the file for the peers; split: a share of the CPU experts goes to them
+    float remote_share = 0.5f;               ///< split's share of a layer's CPU experts, in (0, 1]
+    int remote_timeout_ms = 0;               ///< the peers' connect/send/receive/upload timeout (0: the client's default)
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
     int peer_reserve_mib = 600;       ///< default reserve per peer

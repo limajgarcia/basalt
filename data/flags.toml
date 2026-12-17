@@ -383,6 +383,18 @@ pool-workers.flag = {value = "N", type = "int", default = 0, label = "pool"}
 pool-workers.help = "CPU expert pool worker count.  Auto when not set: every physical core\nexcept the one the host loop spins on (on a hybrid CPU, with --pool-affinity\nauto: P-cores minus 1 plus the E-cores; p-cores: P-cores minus 1),\nlowered so the workers and the host thread fit a cgroup CPU quota\n(container CPU limit).  On a hybrid CPU with neither pool flag set,\nmost models' first decode windows measure that count against the one\nwith half the E-cores and keep the faster of the two (within 2%: the smaller); a count\nbetween them is not measured."
 pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cores", "all"], default = "auto", error = "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", area = "basalt generate"}
 pool-affinity.help = "Which cores size the worker pool (workers are not pinned): all (one\nworker per physical core), auto (hybrid CPUs: the P-cores minus the\nhost's, plus the E-cores) or p-cores (the P-cores minus the host's).\nAuto when not set."
+remote-peer.flag = {value = "HOST:PORT", type = "string", models = ["deepseek41"]}
+remote-peer.help = "a remote expert peer to spill experts to: the HOST:PORT of its\nbasalt-expert-worker, repeatable.  The experts the RAM cannot hold are\nuploaded there once at the start and computed there over the network,\nso a machine without the RAM runs a bigger expert tier at the network's\nspeed."
+remote-peer.doc = {type = "`HOST:PORT`, repeatable", default = "none", text = "DeepSeek: a remote expert peer (`HOST:PORT` of its `basalt-expert-worker`), repeatable. The experts the RAM cannot hold are uploaded to the peers once at the start; their decode share is computed there and sent back over the network."}
+remote-mode.flag = {value = "MODE", type = "choice", choices = ["spill", "split"], default = "spill", error = "unknown --remote-mode value '{value}' (expected spill or split)", models = ["deepseek41"]}
+remote-mode.help = "how the peers take their share: spill (the experts the RAM cannot\nhold leave the file for the peers) or split (a share of every layer's\nCPU experts goes to the peers instead, --remote-share)."
+remote-mode.doc = {type = "`spill` or `split`", default = "`spill`", text = "DeepSeek: how the remote expert peers take their share of the experts."}
+remote-share.flag = {value = "F", type = "f64", default = 0.5, models = ["deepseek41"]}
+remote-share.help = "with --remote-mode split: the share of every layer's CPU experts\nthe peers take instead of computing them at home (0 to 1)."
+remote-share.doc = {type = "0 to 1", default = "0.5", text = "DeepSeek, with `--remote-mode split`: the share of a layer's CPU experts the remote peers take."}
+remote-timeout-ms.flag = {value = "N", type = "int", default = 0, models = ["deepseek41"]}
+remote-timeout-ms.help = "connect, send, receive and upload timeout of every peer, in\nmilliseconds; 0 takes the engine's own default."
+remote-timeout-ms.doc = {type = "milliseconds", default = "0", text = "DeepSeek: the remote peers' connect, send, receive and upload timeout, in milliseconds (0: the engine's default)."}
 mmap-experts.flag = {models = ["qwen4exp"]}
 mmap-experts.help = "opt OUT of the default resident RAM copy, back to a file mapping.\nThe A/B arm: the mmap's rate depends on the OS page cache holding\nthe experts, so cold and warm runs differ."
 mmap-experts.doc = {type = "switch", default = "off", text = "Flash-Next only. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks."}
