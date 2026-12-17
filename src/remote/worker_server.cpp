@@ -7,6 +7,7 @@
 #include "basalt/remote/protocol.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <vector>
 
@@ -52,6 +53,11 @@ struct WorkerServer::Session {
     uint8_t* act = nullptr;
     size_t act_stride = 0;
     std::vector<float> rows;   ///< kMaxOutputs * n_embd: the batch's staged rows
+    // Live activity counters printed at most every 2 s (and after a short idle pause) off the critical path.
+    uint64_t total_batches = 0, total_rows = 0;
+    uint64_t win_batches = 0, win_rows = 0, win_us = 0;
+    std::chrono::steady_clock::time_point last_log_t{};
+    std::chrono::steady_clock::time_point last_eval_t{};
 
     void release() {
         for (Blob& b : blobs_)
@@ -109,6 +115,18 @@ bool WorkerServer::serve(platform::TcpStream& sock, std::string& err) {
     Session& s = *session_;
     err.clear();
     bool greeted = false;   // before HELLO, bound idle wait so a stray port-scanner cannot lock the worker
+    auto flush_activity = [&](const char* tag) {
+        if (s.win_batches == 0) return;
+        const double avg_ms = (double) s.win_us / (1000.0 * (double) s.win_batches);
+        basalt::log::info("basalt worker", "%s: +%llu batch%s, +%llu expert%s (avg %.1f ms/batch) | total: %llu batches, %llu experts",
+                          tag, (unsigned long long) s.win_batches, s.win_batches == 1 ? "" : "es",
+                          (unsigned long long) s.win_rows, s.win_rows == 1 ? "" : "s", avg_ms,
+                          (unsigned long long) s.total_batches, (unsigned long long) s.total_rows);
+        s.win_batches = 0;
+        s.win_rows = 0;
+        s.win_us = 0;
+        s.last_log_t = std::chrono::steady_clock::now();
+    };
     for (;;) {
         // After HELLO, wait indefinitely between messages: in --serve mode the host may spend >60 s loading its
         // local RAM tier or sit idle for hours between prompts. Before HELLO, drop silent connections after 5 s.
@@ -122,6 +140,10 @@ bool WorkerServer::serve(platform::TcpStream& sock, std::string& err) {
                     err = "timed out waiting for HELLO";
                     return false;
                 }
+            } else if (s.win_batches > 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - s.last_eval_t).count() >= 1500)
+                    flush_activity("idle");
             }
         }
         if (stop_) {
@@ -305,7 +327,9 @@ bool WorkerServer::serve(platform::TcpStream& sock, std::string& err) {
             }
             case kEvalBatch: {
                 int n_outputs = 0;
+                const auto t0 = std::chrono::steady_clock::now();
                 const int status = s.ready ? eval_batch(s, r, &n_outputs) : kStatusNotReady;
+                const auto t1 = std::chrono::steady_clock::now();
                 Writer w;
                 w.begin(kEvalResult, h.seq);
                 w.i32(status);
@@ -317,6 +341,18 @@ bool WorkerServer::serve(platform::TcpStream& sock, std::string& err) {
                 if (status != kStatusOk) {
                     err = "the batch was refused (status " + std::to_string(status) + ")";
                     return false;   // a refused batch ends the session: the host zeroes its rows and moves on
+                }
+                // Log off the critical path (after reply is on the wire): first batch immediately, then every 2 s.
+                const uint64_t dt_us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+                ++s.total_batches;
+                s.total_rows += (uint64_t) n_outputs;
+                ++s.win_batches;
+                s.win_rows += (uint64_t) n_outputs;
+                s.win_us += dt_us;
+                s.last_eval_t = t1;
+                if (s.total_batches == 1 ||
+                    std::chrono::duration_cast<std::chrono::milliseconds>(t1 - s.last_log_t).count() >= 2000) {
+                    flush_activity("active");
                 }
                 break;
             }
@@ -333,6 +369,10 @@ bool WorkerServer::serve(platform::TcpStream& sock, std::string& err) {
                 break;
             }
             case kClose:
+                flush_activity("done");
+                if (s.total_batches > 0)
+                    basalt::log::info("basalt worker", "session closed: %llu batches, %llu experts computed",
+                                      (unsigned long long) s.total_batches, (unsigned long long) s.total_rows);
                 err.clear();
                 return true;
             default:
