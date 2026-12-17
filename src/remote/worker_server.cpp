@@ -108,12 +108,21 @@ bool WorkerServer::run(std::string& err) {
 bool WorkerServer::serve(platform::TcpStream& sock, std::string& err) {
     Session& s = *session_;
     err.clear();
+    bool greeted = false;   // before HELLO, bound idle wait so a stray port-scanner cannot lock the worker
     for (;;) {
-        // Wait indefinitely between messages: in --serve mode the host may spend >60 s loading its local RAM tier
-        // or sit idle for hours between user prompts. SO_RCVTIMEO still bounds stalls once a message starts arriving.
+        // After HELLO, wait indefinitely between messages: in --serve mode the host may spend >60 s loading its
+        // local RAM tier or sit idle for hours between prompts. Before HELLO, drop silent connections after 5 s.
+        int waited_ms = 0;
         while (!stop_) {
             if (sock.wait_readable(200, err)) break;
             if (!err.empty()) return false;
+            if (!greeted) {
+                waited_ms += 200;
+                if (waited_ms >= 5000) {
+                    err = "timed out waiting for HELLO";
+                    return false;
+                }
+            }
         }
         if (stop_) {
             err.clear();
@@ -159,6 +168,7 @@ bool WorkerServer::serve(platform::TcpStream& sock, std::string& err) {
                 const uint8_t sha[16] = {};
                 w.raw(sha, sizeof sha);
                 if (!reply(w)) return false;
+                greeted = true;
                 basalt::log::info("basalt worker", "peer hello: %d pool workers, %.1f GiB available", pool_.workers(),
                                   (double) avail / 1073741824.0);
                 break;
