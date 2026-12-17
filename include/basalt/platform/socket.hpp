@@ -31,6 +31,9 @@ public:
     /// Sends and receives up to this many milliseconds each (0: the platform's own, which blocks). One call
     /// serves the thread that owns the stream.
     void set_timeouts(int send_ms, int recv_ms);
+    /// Waits up to `poll_ms` for the peer to send at least one byte or close the connection.
+    /// True when readable/closed; false with empty `err` on tick timeout, false with `err` on failure.
+    bool wait_readable(int poll_ms, std::string& err);
     /// Writes all `n` bytes, or fails with why (a failed write leaves the stream broken: the peer may hold part).
     bool send_all(const void* data, size_t n, std::string& err);
     /// Reads all `n` bytes, or fails with why (a peer that closed early, or a timeout, breaks the stream).

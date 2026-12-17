@@ -109,6 +109,16 @@ bool WorkerServer::serve(platform::TcpStream& sock, std::string& err) {
     Session& s = *session_;
     err.clear();
     for (;;) {
+        // Wait indefinitely between messages: in --serve mode the host may spend >60 s loading its local RAM tier
+        // or sit idle for hours between user prompts. SO_RCVTIMEO still bounds stalls once a message starts arriving.
+        while (!stop_) {
+            if (sock.wait_readable(200, err)) break;
+            if (!err.empty()) return false;
+        }
+        if (stop_) {
+            err.clear();
+            return true;
+        }
         uint8_t head[kHeaderBytes];
         if (!sock.recv_all(head, sizeof head, err)) return false;
         MsgHeader h;

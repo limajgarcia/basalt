@@ -438,6 +438,47 @@ bool TcpStream::accept(TcpStream& out, int poll_ms, std::string& err) {
     return true;
 }
 
+bool TcpStream::wait_readable(int poll_ms, std::string& err) {
+    err.clear();
+    if (h_ == kNone) {
+        err = "not connected";
+        return false;
+    }
+    if (broken_) {
+        err = "the connection is broken";
+        return false;
+    }
+#if defined(_WIN32)
+    pollfd pfd;
+    pfd.fd = (SOCKET) h_;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    const int pr = WSAPoll(&pfd, 1, poll_ms);
+    if (pr == 0) return false;
+    if (pr < 0) {
+        if (WSAGetLastError() == WSAEINTR) return false;
+        broken_ = true;
+        err = last_error();
+        return false;
+    }
+    return (pfd.revents & (POLLIN | POLLERR | POLLHUP)) != 0;
+#else
+    struct pollfd pfd;
+    pfd.fd = (int) h_;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    const int pr = poll(&pfd, 1, poll_ms);
+    if (pr == 0) return false;
+    if (pr < 0) {
+        if (errno == EINTR) return false;
+        broken_ = true;
+        err = last_error();
+        return false;
+    }
+    return (pfd.revents & (POLLIN | POLLERR | POLLHUP)) != 0;
+#endif
+}
+
 bool TcpStream::send_all(const void* data, size_t n, std::string& err) {
     err.clear();
     if (h_ == kNone) {
