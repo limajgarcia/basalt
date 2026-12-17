@@ -379,8 +379,8 @@ bool TcpStream::listen(const std::string& host_port, std::string& err) {
         const int br = bind((SOCKET) s, ai->ai_addr, (int) ai->ai_addrlen);
         const int lr = br == 0 ? ::listen((SOCKET) s, 8) : -1;
 #else
-        const int br = bind((int) s, ai->ai_addr, ai->ai_addrlen);
-        const int lr = br == 0 ? listen((int) s, 8) : -1;
+        const int br = ::bind((int) s, ai->ai_addr, ai->ai_addrlen);
+        const int lr = br == 0 ? ::listen((int) s, 8) : -1;
 #endif
         if (lr == 0) {
             made = s;

@@ -78,6 +78,7 @@ static inline int32x4_t basalt_vdotq_s32_emu(int32x4_t acc, int8x16_t a, int8x16
     return vaddq_s32(acc, vpaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)));
 }
 #define ggml_vdotq_s32(a, b, c) basalt_vdotq_s32_emu(a, b, c)
+#define vdotq_s32(a, b, c) basalt_vdotq_s32_emu(a, b, c)
 #endif
 
 void quantize_row_q8_K_ref(const float * GGML_RESTRICT x, block_q8_K * GGML_RESTRICT y, int64_t k);

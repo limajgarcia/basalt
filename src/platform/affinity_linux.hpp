@@ -31,7 +31,11 @@ inline int get_thread_affinity(std::vector<unsigned long>& mask, std::vector<int
     for (int count = CPU_SETSIZE;;) {
         LinuxCpuSet current(count);
         if (!current.set) return ENOMEM;
+#if defined(__ANDROID__)
+        const int error = sched_getaffinity(0, current.bytes, current.set) == 0 ? 0 : errno;
+#else
         const int error = pthread_getaffinity_np(pthread_self(), current.bytes, current.set);
+#endif
         if (error == 0) {
             mask.resize(current.bytes / sizeof(unsigned long));
             std::memcpy(mask.data(), current.set, current.bytes);

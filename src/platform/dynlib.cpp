@@ -143,9 +143,13 @@ std::string DynLib::open_error() { return t_open_error; }
 std::string DynLib::versioned_name(const char* name, int major) { return "lib" + std::string(name) + ".so." + std::to_string(major); }
 
 std::string DynLib::path() const {
+#if defined(__ANDROID__)
+    return std::string();
+#else
     struct link_map* lm = nullptr;
     if (h_ == nullptr || dlinfo(h_, RTLD_DI_LINKMAP, &lm) != 0 || lm == nullptr || lm->l_name == nullptr) return std::string();
     return lm->l_name;
+#endif
 }
 
 void* DynLib::address(const char* name) const { return h_ == nullptr ? nullptr : dlsym(h_, name); }
