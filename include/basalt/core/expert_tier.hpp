@@ -1,8 +1,9 @@
 // include/basalt/core/expert_tier.hpp - where the routed experts of a pack live while a token runs.
 //
-// An expert's home is a slot of the main card, a slot of a second card, the pinned RAM tier or the pack file mapped
-// read-only (core::policy::Homes); the routing order deals them out at the start. With experts left in the file, the RAM tier
-// is also a cache of it: a lookup reads the file experts it routes to into the places of the layer's least recently used
+// An expert's home is a slot of the main card, a slot of a second card, the pinned RAM tier, a remote expert peer or the
+// pack file mapped read-only (core::policy::Homes); the routing order deals them out at the start. With experts left in
+// the file, the RAM tier is also a cache of it: a lookup reads the file experts it routes to into the places of the layer's
+// least recently used
 // pinned ones (FileReads), and the CPU computes them from there. The main card's other slots (shared
 // core::ExpertCache storage) hold copies of pinned experts; its homes and copies share a per-layer LRU, and a home that
 // loses its slot, on either card, goes to RAM, into the place of the expert taking the slot. The GPUs compute the experts they
@@ -27,6 +28,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/remote/client.hpp"
 
 #include <cuda_runtime.h>
 
@@ -145,6 +147,17 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+    /// The remote expert peers (BSRP over TCP): `host:port` addresses, in the order they are given. The tier uploads the
+    /// experts that leave the file to them and their decode share goes over the network, computed by the peers' own CPU
+    /// pools. Empty: no remote tier, and the experts the RAM cannot hold stay in the file.
+    std::vector<std::string> remote_peers;
+    /// `spill`: the peers take what the RAM's shortfall leaves the file (the plan after RAM); `split`: a share of every
+    /// layer's CPU experts goes to the peers instead, dealt by routing rank. Anything else is refused at the start.
+    std::string remote_mode = "spill";
+    /// `split` only: the share of a layer's CPU experts the peers take, in (0, 1]; 0.5 takes half.
+    float remote_share = 0.5f;
+    /// Connect, send, receive and upload timeout of every peer, in milliseconds; 0: the client's own default.
+    int remote_timeout_ms = 0;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -183,6 +196,7 @@ public:
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
+        int8_t remote[kMaxK] = {};         ///< the remote expert peer's index that computes the entry, -1 when none; the lookup fills every entry
     };
 
     /// The window rows that use one looked-up expert: row i of token tok[i] is `row[i]` of the output rows.
@@ -407,9 +421,10 @@ public:
     const float* zero_row() const { return zero_row_; }
 
     void report(const char* tag) const;
-    /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
+    /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a remote peer's, a bus copy's or
+    /// the second card's.
     int64_t hits() const { return hits_; }
-    int64_t lookups() const { return hits_ + cpu_; }
+    int64_t lookups() const { return hits_ + cpu_ + remote_hits_; }
     int64_t offloaded() const { return fetched_ + peer_hits_; }
     /// Of the CPU's, those read from the file.
     int64_t file_lookups() const { return file_hits_; }
@@ -459,6 +474,9 @@ private:
     /// A layer split's stage: each stage opens a tier of its own on the card that runs its layers.
     bool split_stage() const { return s_.profile_layers > 0 && peers_.empty(); }
     bool load_ram(core::LoadPlan& reads, std::string& err);
+    /// The start's remote phase: the geometry and formats to every peer, then every remote expert's blob from the pack
+    /// to its owner. False, with why, when a peer refuses or a blob cannot be read.
+    bool remote_load(std::string& err);
     bool land_ram(std::string& err);
     bool open_share(size_t card, std::string& err);
     void fill_share_rates();
@@ -498,6 +516,11 @@ private:
     uint64_t blob_off_at(int layer, int e) const;
     /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact offset or slot-strided place).
     uint8_t* ram_ptr(int layer, int e) const;
+    /// The peers' share of one layer's lookups goes out before the local pool starts (the bytes are on the wire while
+    /// the pool computes) and finish_cpu() joins it. No-op without remote peers. `start`/`tok`/`row` null: one token
+    /// per entry, entry i's row is i (start_cpu's shape).
+    void remote_dispatch(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
+                         float* rows, bool reading) const;
     /// v8: the CPU share of a per-expert layer, in jobs grouped by their format (the uniform path above stays untouched).
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
@@ -643,6 +666,9 @@ private:
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
+    std::vector<int8_t> remote_owner_;      ///< [layer * n_expert + e] the remote peer's index that computes the expert, -1 for none
+    std::vector<int> remote_quota_;         ///< [peer] the experts per layer that peer holds in spill mode (its RAM share)
+    std::unique_ptr<remote::RemoteExpertClient> remote_;   ///< null without remote peers: no expert is computed remotely
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
@@ -687,7 +713,8 @@ private:
     float* zero_row_ = nullptr;
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
-    int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+    int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0,
+          remote_hits_ = 0;
 };
 
 // (inline: the models that do not link the tier's other code call it too)

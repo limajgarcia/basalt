@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <random>
 #include <utility>
 #include <vector>
@@ -42,6 +43,7 @@ ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 ExpertTier::~ExpertTier() {
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier freed below
+    if (remote_) remote_->close();   // the peers' batches write into rows the model owns: stop them before anything goes
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
     if (copy_stream_) issue(-1, kAllPieces);
@@ -101,6 +103,36 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         max_blob = std::max(max_blob, aligned);
         any_per_expert = any_per_expert || has_per_expert(l);
         compact_ram_total += layer_bytes(l);
+    }
+    // the remote expert peers first: the spill slots depend on what each peer's RAM holds, which the handshake says.
+    // A peer that cannot be reached at the start fails the start (a configured tier that silently vanished would
+    // change what the machine computes, and where).
+    int remote_slots = 0;
+    if (!s_.remote_peers.empty()) {
+        if (s_.remote_mode != "spill" && s_.remote_mode != "split") {
+            err = s_.name + ": remote mode must be spill or split";
+            return false;
+        }
+        if (s_.remote_mode == "split" && !(s_.remote_share > 0.0f && s_.remote_share <= 1.0f)) {
+            err = s_.name + ": remote share must be in (0, 1]";
+            return false;
+        }
+        remote_ = std::make_unique<remote::RemoteExpertClient>(s_.remote_peers, s_.remote_timeout_ms);
+        if (!remote_->connect(err)) {
+            err = s_.name + ": " + err;
+            remote_.reset();
+            return false;
+        }
+        if (s_.remote_mode == "spill") {   // what each peer's RAM holds, in slots of every layer
+            for (size_t p = 0; p < remote_->peer_count(); ++p) {
+                const uint64_t quota = remote_->avail_ram(p) / std::max<uint64_t>(one_each_ram, 1);
+                remote_quota_.push_back((int) std::min<uint64_t>(quota, (uint64_t) n_expert_));
+                remote_slots += remote_quota_.back();
+            }
+        }
+        std::string addrs;
+        for (size_t p = 0; p < remote_->peer_count(); ++p) addrs += (p ? ", " : "") + remote_->address(p);
+        basalt::log::info(s_.area.c_str(), "remote expert peers: %s (%s mode)", addrs.c_str(), s_.remote_mode.c_str());
     }
     fetch_scratch_max_blob_ = max_blob;
     uint64_t free_b = 0, total_b = 0;
@@ -300,7 +332,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const int ram_cap = (unified || s_.keep_homes) ? 0
                         : ram_given ? -1
                         : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
-    homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+    homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap, remote_slots);
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         avail = available();
@@ -345,13 +377,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             main_homes -= carve;
         }
         ram_slots = ram_in();
-        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap, remote_slots);
     }
     // Compact v8 peer slots require pinned peer homes (no move_to_peer swaps), so fall back to max_blob capacity
     // whenever experts spill to the file.
     if (homes_.file > 0 && any_per_expert && !peers_.empty() && peer_slots > uniform_peer_slots) {
         peer_slots = uniform_peer_slots;
-        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap, remote_slots);
     }
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
     const uint64_t est_ram_bytes =
@@ -462,8 +494,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         free_events_.push_back((int) i);
     }
 
-    // the CPU side: the file view, the per-layer formats, the pool
-    if (homes_.file > 0) {
+    // the CPU side: the file view (the file's experts, or the remote ones' blobs the prompt path reads), the formats,
+    // the pool
+    if (homes_.file > 0 || remote_) {
         std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(s_.path, &err);
         if (!mf) return false;
         file_ = std::move(*mf);
@@ -531,6 +564,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
+    if (remote_ && !remote_load(err)) return false;   // the geometry and the remote experts' blobs, before the first token
     if (homes_.file > 0 && cover_ > 0) {
         // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
         // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and
@@ -563,10 +597,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (layers %d-%d)", peers_[c]->device(),
                               (long long) nl * homes_.peer, blocks_.lo[c], blocks_.hi[c] - 1);
     }
-    basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card copies %lld "
+    basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, remote %d, file %d; main card copies %lld "
                  "(%.0f MiB free as the tier opened)",
-                 n_expert_, homes_.main, homes_.peer, homes_.ram, homes_.file, (long long) (per_layer_ + ext_per_layer_ - homes_.main),
-                 (double) free_b / 1048576.0);
+                 n_expert_, homes_.main, homes_.peer, homes_.ram, homes_.remote, homes_.file,
+                 (long long) (per_layer_ + ext_per_layer_ - homes_.main), (double) free_b / 1048576.0);
     program::warn_spill(spill(), peers_.empty() ? ", or --gpu 0,1 --gpu-mode peer" : "");
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %.2f GiB, %lld of %d experts per layer (%.0f%%); CPU pool %d workers",
                  cache_.gib(), (long long) per_layer_, n_expert_, 100.0 * (double) per_layer_ / n_expert_, pool_->workers());
@@ -578,7 +612,103 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         basalt::log::info(s_.area.c_str(), "VRAM expert tier copies by layer (the model's weights): %s", by.c_str());
     }
     // the RAM the tier took emptied the file cache; with no expert read from the file, it takes the token embedding back
-    if (homes_.file == 0 && s_.host.ram_only) s_.host.ram_only();
+    // (the remote peers' blobs are read from the file view too, so it stays while any peer is configured)
+    if (homes_.file == 0 && !remote_ && s_.host.ram_only) s_.host.ram_only();
+    return true;
+}
+
+// The start's remote phase: the geometry and formats to every peer, then every remote expert's blob from the pack to
+// its owner. The uploads run at the network's pace, once, before the first token; a peer that fails ends the start.
+bool ExpertTier::remote_load(std::string& err) {
+    if (s_.remote_mode == "split") {   // the share is assigned by rank before the start: say now what a peer cannot
+        for (size_t p = 0; p < remote_->peer_count(); ++p) {   // hold, instead of minutes into the uploads
+            uint64_t need = 0;
+            for (int l = 0; l < n_layers_; ++l)
+                for (int e = 0; e < n_expert_; ++e)
+                    if (remote_owner_[(size_t) l * n_expert_ + e] == (int8_t) p) need += blob_bytes_at(l, e);
+            if (need > remote_->avail_ram(p)) {
+                char why[256];
+                std::snprintf(why, sizeof why, "remote peer %s needs %.1f GiB for split share %.2f, has %.1f GiB available",
+                              remote_->address(p).c_str(), (double) need / 1073741824.0, (double) s_.remote_share,
+                              (double) remote_->avail_ram(p) / 1073741824.0);
+                err = s_.name + ": " + why;
+                return false;
+            }
+        }
+    }
+    remote::ModelWire wire;
+    wire.n_layers = n_layers_;
+    wire.n_expert = n_expert_;
+    wire.n_embd = s_.n_embd;
+    wire.n_ff = s_.n_ff;
+    wire.per_expert_v8 = !fmt_at_.empty();
+    for (int l = 0; l < n_layers_; ++l) {
+        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+        remote::LayerWire lw;
+        lw.clamp = el.clamp;
+        lw.gate_softcap = el.gate_softcap;
+        lw.up_softcap = el.up_softcap;
+        lw.gelu = el.gelu;
+        if (!el.blob_bytes) {   // a dense lead layer: no experts, no format (the worker keeps an empty one)
+            lw.gu_type = lw.d_type = -1;
+        } else if (has_per_expert(l)) {
+            const auto& lay = kernels::cpu::expert_layout();
+            const bool from_spec = el.has_per_expert();
+            lw.expert_gu_type.resize((size_t) n_expert_);
+            lw.expert_up_type.resize((size_t) n_expert_);
+            lw.expert_d_type.resize((size_t) n_expert_);
+            for (int e = 0; e < n_expert_; ++e) {
+                const int gu = from_spec ? el.expert_gu_type[(size_t) e] : lay.gu_type(l, e);
+                lw.expert_gu_type[(size_t) e] = gu;
+                lw.expert_up_type[(size_t) e] =
+                    from_spec ? (el.expert_up_type.empty() ? gu : el.expert_up_type[(size_t) e]) : lay.up_type(l, e);
+                lw.expert_d_type[(size_t) e] = from_spec ? el.expert_d_type[(size_t) e] : lay.d_type(l, e);
+            }
+            // The layer's representative: the first expert that has a blob of its own, so the worker reads this layer
+            // as the experts layer it is (its per-expert loop then refines every type it was given).
+            for (int e = 0; e < n_expert_; ++e) {
+                if (blob_bytes_at(l, e)) {
+                    lw.gu_type = lw.expert_gu_type[(size_t) e];
+                    lw.up_type = lw.expert_up_type[(size_t) e];
+                    lw.d_type = lw.expert_d_type[(size_t) e];
+                    break;
+                }
+            }
+        } else {
+            lw.gu_type = el.gu_type;
+            lw.d_type = el.d_type;
+            if (wire.per_expert_v8) {   // a v8 model's uniform layer: the worker reads the arrays of every layer
+                lw.expert_gu_type.assign((size_t) n_expert_, el.gu_type);
+                lw.expert_up_type.assign((size_t) n_expert_, -1);
+                lw.expert_d_type.assign((size_t) n_expert_, el.d_type);
+            }
+        }
+        wire.layers.push_back(std::move(lw));
+    }
+    if (!remote_->init_model(wire, err)) return false;
+    long long n_up = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t idx = (size_t) l * n_expert_ + (size_t) e;
+            const int owner = remote_owner_[idx];
+            if (owner < 0 || !blob_bytes_at(l, e)) continue;
+            const uint64_t bytes = blob_bytes_at(l, e);
+            remote::UploadBlob up;
+            up.layer = l;
+            up.expert = e;
+            up.blob.resize((size_t) bytes);
+            if (!platform::pread_all(s_.fd, up.blob.data(), bytes, blob_off_at(l, e))) {
+                err = s_.name + ": cannot read the blob of layer " + std::to_string(l) + " expert " + std::to_string(e) +
+                      " to upload";
+                return false;
+            }
+            if (!remote_->queue_upload((size_t) owner, std::move(up), err)) return false;
+            ++n_up;
+        }
+    }
+    if (!remote_->wait_uploads(err)) return false;
+    basalt::log::info(s_.area.c_str(), "remote experts: %lld uploaded to %zu peer%s", n_up, remote_->peer_count(),
+                      remote_->peer_count() == 1 ? "" : "s");
     return true;
 }
 

@@ -62,18 +62,21 @@ struct Homes {
     int main = 0;   ///< on the main card and nowhere else; 0 when its slots are only copies of the RAM tier
     int peer = 0;   ///< on the second card and nowhere else
     int ram = 0;    ///< pinned in RAM
+    int remote = 0; ///< uploaded to a remote expert peer, which computes them over the network
     int file = 0;   ///< read from the pack
 };
 
 /// `main_slots`: what the main card can hold through a prompt at the full context; `peer_slots`: the room on the second
 /// card (0 without one); `ram_slots`: the room in RAM above the floor right now; `ram_cap`: the places per layer the
 /// machine has for the tier whatever else is running (its total RAM less the engine's own buffers and the floor, not
-/// limited to one layer's experts), or -1 when the tier's size was given and `ram_slots` is all there is.
+/// limited to one layer's experts), or -1 when the tier's size was given and `ram_slots` is all there is;
+/// `remote_slots`: the places per layer the remote expert peers hold (0 without any).
 /// The main card keeps its homes unless `ram_cap` takes what the second card does not and as many places again as the
 /// main card would have homed: copies-only decodes slower than homes, so it is picked only where RAM leaves no doubt.
 /// The choice reads `ram_cap` alone, so page-cache state and other readings of free memory never move it; `ram_slots`
-/// only sizes the tier. What RAM cannot take stays in the file, so a shortfall of N places puts N experts there.
-inline Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_slots, int ram_cap) {
+/// only sizes the tier. After RAM, the remote peers take what they can hold; what is left stays in the file, so a
+/// shortfall of N places puts N experts there.
+inline Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_slots, int ram_cap, int remote_slots = 0) {
     Homes h;
     h.peer = peer_slots < n_expert ? peer_slots : n_expert;
     const int left = n_expert - h.peer;
@@ -82,9 +85,26 @@ inline Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_sl
     if (!roomy) h.main = homed;
     const int rest = left - h.main;
     h.ram = ram_slots < rest ? ram_slots : rest;
-    h.file = rest - h.ram;
+    const int after_ram = rest - h.ram;
+    h.remote = remote_slots < after_ram ? remote_slots : after_ram;
+    h.file = after_ram - h.remote;
     return h;
 }
+
+/// Which remote peer holds the `i`-th remote-placed expert of a layer in spill mode: the peers' quotas (what each
+/// holds, in its order) in sequence. -1 past every quota: the placement never asks for that many.
+inline int remote_owner_of(const std::vector<int>& quota, int i) {
+    int acc = 0;
+    for (size_t q = 0; q < quota.size(); ++q) {
+        acc += quota[q];
+        if (i < acc) return (int) q;
+    }
+    return -1;
+}
+
+/// Split mode's share of a layer's CPU experts in twentieths: at least one and at most nineteen, so the peers always
+/// take something and the local tier always keeps something.
+inline int split_twentieths(float share) { return std::clamp((int) std::lround((double) share * 20.0), 1, 19); }
 
 /// Host RAM room a tier covering `n_layers` of the model's `total_layers` MoE layers counts toward `plan_homes`'s
 /// `ram_cap` (the whole machine's expert RAM room shared proportionally by layer count). When this tier owns every
@@ -189,14 +209,16 @@ inline int unified_carve_homes_by_bytes(uint64_t host_avail, int main_homes, Hom
 }
 
 /// Where the expert at routing rank `r` lives: the main card's homes first, then the head of the RAM tier when the
-/// main card's slots copy it (`copies` slots), the second card's homes, the rest of the RAM tier, the file.
-enum class Place { Main, Peer, Ram, File };
+/// main card's slots copy it (`copies` slots), the second card's homes, the rest of the RAM tier, the remote peers',
+/// then the file.
+enum class Place { Main, Peer, Ram, Remote, File };
 inline Place place_of_rank(const Homes& h, int copies, int r) {
     if (r < h.main) return Place::Main;
     const int lead = h.main > 0 ? 0 : copies < h.ram ? copies : h.ram;
     if (r - h.main < lead) return Place::Ram;
     if (r - h.main - lead < h.peer) return Place::Peer;
-    return r < h.main + h.peer + h.ram ? Place::Ram : Place::File;
+    if (r < h.main + h.peer + h.ram) return Place::Ram;
+    return r < h.main + h.peer + h.ram + h.remote ? Place::Remote : Place::File;
 }
 
 /// Several second cards: card c holds the second-card homes of layers [lo[c], hi[c]) and of no other layer, so each layer

@@ -136,6 +136,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         lk.experts[i] = e;
         lk.again[i] = false;
         lk.fetched[i] = false;
+        lk.remote[i] = -1;
         lk.dropped[i] = e == -1 && route_tail_skip_ > 0;
         if (lk.dropped[i]) {
             lk.dev[i] = lk.peer[i] = lk.host[i] = nullptr;
@@ -159,6 +160,10 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.dev[i] = nullptr;
             lk.host[i] = nullptr;
             ++peer_hits_;
+        } else if (remote_owner_[idx] >= 0) {
+            lk.dev[i] = lk.host[i] = nullptr;
+            lk.remote[i] = remote_owner_[idx];
+            ++remote_hits_;
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
@@ -226,7 +231,7 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
 }
 
 const uint8_t* ExpertTier::host_blob(int layer, int e) const {
-    if (pinned(layer, e) || homes_.file > 0) return blob_of(layer, e);
+    if (pinned(layer, e) || homes_.file > 0 || remote_owner_[(size_t) layer * n_expert_ + e] >= 0) return blob_of(layer, e);
     return nullptr;
 }
 
@@ -246,6 +251,7 @@ bool ExpertTier::all_on_main() const {
 }
 
 void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading) {
+    remote_dispatch(layer, x, lk, nullptr, nullptr, nullptr, rows, reading);
     if (!fmt_at_.empty() && has_per_expert(layer)) {
         cpu_start_grouped(layer, x, lk, nullptr, nullptr, nullptr, rows, reading);
         return;
@@ -253,7 +259,7 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
+        if (lk.dev[i] || lk.peer[i] || lk.remote[i] >= 0 || lk.dropped[i] || lk.reading[i] != reading) continue;
         cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
         cpu_jobs_[n].blob = lk.host[i];
         cpu_jobs_[n].nt = 1;
@@ -285,6 +291,7 @@ void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, c
 
 void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                                 float* rows, bool reading) {
+    remote_dispatch(layer, x, lk, start, tok, row, rows, reading);
     if (!fmt_at_.empty() && has_per_expert(layer)) {
         cpu_start_grouped(layer, x, lk, start, tok, row, rows, reading);
         return;
@@ -294,7 +301,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
     bool quantized[kMaxRows] = {};
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
+        if (lk.dev[i] || lk.peer[i] || lk.remote[i] >= 0 || lk.dropped[i] || lk.reading[i] != reading) continue;
         for (int j = start[i]; j < start[i + 1]; ++j) {
             if ((j - start[i]) % kernels::cpu::MAXT == 0) {   // a job takes MAXT rows: the expert's next rows start another
                 if (n == kMaxJobs) break;
@@ -316,6 +323,42 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
     cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
 
+// The peers' share of one layer: every entry the lookup marked remote goes to its peer as one submit (the expert runs
+// are contiguous, as start_cpu_window builds them), before the local pool starts. n_tok is the most token the entries
+// name; a peer with no entries is not sent to.
+void ExpertTier::remote_dispatch(int layer, const float* x, const Lookup& lk, const int* start, const int* tok,
+                                 const int* row, float* rows, bool reading) const {
+    if (!remote_) return;
+    const int n_embd = s_.n_embd;
+    for (size_t p = 0; p < remote_->peer_count(); ++p) {
+        int experts[kMaxK], starts[kMaxK + 1], toks[kMaxK * kMaxWindow], rows_i[kMaxK * kMaxWindow];
+        int m = 0, e = 0, n_tok = 0;
+        for (int i = 0; i < lk.k; ++i) {
+            if (lk.remote[i] != (int8_t) p || lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading)
+                continue;
+            experts[m] = lk.experts[i];
+            starts[m] = e;
+            if (start == nullptr) {
+                toks[e] = 0;
+                rows_i[e] = i;
+                ++e;
+                n_tok = 1;
+            } else {
+                for (int j = start[i]; j < start[i + 1]; ++j) {
+                    toks[e] = tok[j];
+                    rows_i[e] = row[j];
+                    ++e;
+                    n_tok = std::max(n_tok, tok[j] + 1);   // the window's tokens need not arrive in order
+                }
+            }
+            ++m;
+        }
+        if (!e) continue;
+        starts[m] = e;
+        remote_->submit(p, (int32_t) layer, x, n_tok, rows, experts, starts, toks, rows_i, m, n_embd);
+    }
+}
+
 // v8: a layer whose experts have types of their own.  Experts that share the same activation format and kernel family
 // (e.g. all PAIR1 bitrates on an STQ layer) run together in ONE asynchronous pool batch via per-job `ExpertJobMulti::fmt`,
 // eliminating synchronous host waits between bitrates so CPU work fully overlaps GPU execution.
@@ -327,7 +370,7 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
     cpu_batch_active_ = false;
     auto is_exl3_fam = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
     for (int i0 = 0; i0 < lk.k; ++i0) {
-        if (done[i0] || lk.dev[i0] || lk.peer[i0] || lk.dropped[i0] || lk.reading[i0] != reading) continue;
+        if (done[i0] || lk.dev[i0] || lk.peer[i0] || lk.remote[i0] >= 0 || lk.dropped[i0] || lk.reading[i0] != reading) continue;
         // Only if a layer genuinely mixes incompatible activation formats (e.g. GGUF + STQ) do we finish the previous batch.
         if (cpu_batch_active_) {
             cpu_batch_active_ = false;
@@ -338,7 +381,7 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
         bool quantized[kMaxRows] = {};
         int n = 0;
         for (int i = i0; i < lk.k; ++i) {
-            if (done[i] || lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
+            if (done[i] || lk.dev[i] || lk.peer[i] || lk.remote[i] >= 0 || lk.dropped[i] || lk.reading[i] != reading) continue;
             const kernels::cpu::NativeFmt& fi = fmt_at_[base + (size_t) lk.experts[i]];
             if (fi.gu_act != f.gu_act || is_exl3_fam(fi.gu_type) != fam0) continue;
             done[i] = true;
@@ -380,20 +423,28 @@ void ExpertTier::finish_cpu() {
     const bool had_cpu = cpu_batch_active_;
     if (cpu_batch_active_) {
         cpu_batch_active_ = false;
-        pool_->finish_split_multi_native();
+        pool_->finish_split_multi_native();   // the host thread joins the drain: it computes the tail, not just waits
     }
-    if (!fetch_active_.exchange(false, std::memory_order_acquire) || !had_cpu) return;
-    const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
-    const bool peer_busy = fetch_peer_ && fetch_peer_->fetch_busy();
-    if (q == cudaSuccess || q == cudaErrorNotReady) {
-        // the CPU share just joined: either PCIe link still busy says the bus share was too big, both idle says it was small.
-        // Only a layer that ran a CPU batch beside the bus measures anything: with every miss on the bus the query says
-        // busy no matter how the split performs.
-        const bool bus_busy = (q == cudaErrorNotReady) || peer_busy;
-        const int reg = core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed));
-        const float cur = bus_share_[reg].load(std::memory_order_relaxed);
-        const uint32_t obs = bus_obs_[reg].fetch_add(1, std::memory_order_relaxed);
-        bus_share_[reg].store(core::policy::update_bus_share(cur, bus_busy, obs), std::memory_order_relaxed);
+    if (fetch_active_.exchange(false, std::memory_order_acquire) && had_cpu) {
+        const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
+        const bool peer_busy = fetch_peer_ && fetch_peer_->fetch_busy();
+        if (q == cudaSuccess || q == cudaErrorNotReady) {
+            // the CPU share just joined: either PCIe link still busy says the bus share was too big, both idle says it was small.
+            // Only a layer that ran a CPU batch beside the bus measures anything: with every miss on the bus the query says
+            // busy no matter how the split performs.
+            const bool bus_busy = (q == cudaErrorNotReady) || peer_busy;
+            const int reg = core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed));
+            const float cur = bus_share_[reg].load(std::memory_order_relaxed);
+            const uint32_t obs = bus_obs_[reg].fetch_add(1, std::memory_order_relaxed);
+            bus_share_[reg].store(core::policy::update_bus_share(cur, bus_busy, obs), std::memory_order_relaxed);
+        }
+    }
+    if (remote_) {
+        std::string rerr;
+        // Last, on purpose: the local pool computed while the peers did, the bus share above is read at the instant
+        // the CPU share ended (not whenever the network answered), and the peers' rows -- mostly arrived already --
+        // are collected now. They landed or were zeroed; a peer that died logged it where it died.
+        remote_->finish(rerr);
     }
 }
 

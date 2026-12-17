@@ -13,6 +13,10 @@ function(basalt_arm64_global_flags)
   endif()
 endfunction()
 
+# The repository root: this file is read from the root project and from tools/remote_worker alike, and the paths
+# below are spelled from here so both configurations find the same sources.
+set(_basalt_arm64_root "${CMAKE_CURRENT_LIST_DIR}/..")
+
 # The NEON kernels use the Armv8.2 dot product (sdot), which GCC and Clang gate behind -march; MSVC has no switch.
 if(MSVC)
   set(BASALT_NEON_FLAGS "")
@@ -33,18 +37,21 @@ function(basalt_arm64_kernels_cpu)
   # the AVX kernels carry a tier suffix past the ISA: `_vnni` (AVX-VNNI-INT8) and `_dpbusd` (the NVFP4 rows' AVX-VNNI rung)
   basalt_drop_sources(kernels_cpu "(_avx[0-9]*(_vnni|_dpbusd)?\\.cpp$|/expert\\.cpp$|f16c_scalar_msvc\\.c$|TARGET_OBJECTS:ggml_dots_avx)")
   set_target_properties(ggml_dots_avx2 ggml_dots_avx512 PROPERTIES EXCLUDE_FROM_ALL ON)
-  add_library(ggml_dots_neon OBJECT src/kernels/cpu/ggml/ggml_cpu_dots_neon.c)
-  target_include_directories(ggml_dots_neon PRIVATE include src/kernels/cpu/ggml)
+  add_library(ggml_dots_neon OBJECT ${_basalt_arm64_root}/src/kernels/cpu/ggml/ggml_cpu_dots_neon.c)
+  target_include_directories(ggml_dots_neon PRIVATE ${_basalt_arm64_root}/include ${_basalt_arm64_root}/src/kernels/cpu/ggml)
   target_compile_options(ggml_dots_neon PRIVATE ${BASALT_NEON_FLAGS})
   target_compile_definitions(ggml_dots_neon PRIVATE ggml_get_type_traits_cpu=ggml_get_type_traits_cpu_neon
                              ggml_vec_dot_mxfp8_q8_0_scalar=ggml_vec_dot_mxfp8_q8_0_scalar_neon
                              ggml_mxfp8_q8_0_prep=ggml_mxfp8_q8_0_prep_neon ggml_mxfp8_q8_0_rows=ggml_mxfp8_q8_0_rows_neon)
   set_target_properties(ggml_dots_neon PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
-  target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_neon.cpp src/kernels/cpu/mxfp4_neon.cpp
-                                     src/kernels/cpu/stq_pair_neon.cpp src/kernels/cpu/x86_absent.cpp
+  target_sources(kernels_cpu PRIVATE ${_basalt_arm64_root}/src/kernels/cpu/q2_neon.cpp
+                                     ${_basalt_arm64_root}/src/kernels/cpu/mxfp4_neon.cpp
+                                     ${_basalt_arm64_root}/src/kernels/cpu/stq_pair_neon.cpp
+                                     ${_basalt_arm64_root}/src/kernels/cpu/x86_absent.cpp
                                      $<TARGET_OBJECTS:ggml_dots_neon>)
-  set_source_files_properties(src/kernels/cpu/q2_neon.cpp src/kernels/cpu/mxfp4_neon.cpp PROPERTIES COMPILE_OPTIONS
-                              "${BASALT_NEON_FLAGS}")
+  set_source_files_properties(${_basalt_arm64_root}/src/kernels/cpu/q2_neon.cpp
+                              ${_basalt_arm64_root}/src/kernels/cpu/mxfp4_neon.cpp
+                              PROPERTIES COMPILE_OPTIONS "${BASALT_NEON_FLAGS}")
 endfunction()
 
 # Tests and benches of the x86 kernels alone: not built, and their ctest entries disabled.

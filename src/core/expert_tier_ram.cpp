@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -23,6 +24,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     cover_ = homes_.ram;
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
+    remote_owner_.assign((size_t) n_layers_ * n_expert_, -1);
     spare_.assign((size_t) n_layers_, -1);
     last_miss_.assign((size_t) n_layers_ * n_expert_, 0);
     std::vector<int32_t> device_home;   // [layer * n_expert + e] the slot of a home on either card, or -1
@@ -52,9 +54,16 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                   peers_[c]->device(), se.c_str());
         }
     }
+    // split mode: the c-th CPU expert of a layer (rank order) goes to a peer when c % 20 < split_num, so the peers
+    // take a twentieth-rounded share of the layer's CPU experts one after another; spill's owners follow remote_quota_.
+    const int split_num = remote_ && s_.remote_mode == "split" ? core::policy::split_twentieths(s_.remote_share) : 0;
+    int max_held = 0;
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
-        int n_main = 0, n_peer = 0;
+        int n_main = 0, n_peer = 0, n_cpu = 0, n_rem = 0;
+        // A copies-only tier seeds its card from the hottest ranks of the RAM tier: split leaves that prefix home and
+        // interleaves only the ranks past it (with card homes of its own the prefix is already on the card).
+        const int vram_lead = homes_.main > 0 ? 0 : (int) base_n(l);
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
@@ -95,13 +104,25 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     device_home[idx] = local;   // the load sink finds the card from the layer
                     break;
                 }
-                case core::policy::Place::Ram: held.push_back(e); break;
+                case core::policy::Place::Ram:
+                    if (r >= vram_lead && remote_ && split_num > 0 && n_cpu++ % 20 < split_num) {
+                        remote_owner_[idx] = (int8_t) (n_rem++ % (int) remote_->peer_count());
+                        break;
+                    }
+                    held.push_back(e);
+                    break;
+                case core::policy::Place::Remote:   // spill: each peer holds its quota of the remote-placed experts, in rank order
+                    remote_owner_[idx] = (int8_t) core::policy::remote_owner_of(remote_quota_, n_rem++);
+                    break;
                 case core::policy::Place::File: break;
             }
         }
         std::sort(held.begin(), held.end());
         for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
+        max_held = std::max(max_held, (int) held.size());
     }
+    // split moved CPU experts to the peers: pin only what stays home, not every slot the plan allowed
+    if (split_num > 0) cover_ = std::min(cover_, max_held);
     if (cover_ <= 0 && device_home.empty()) return true;
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);

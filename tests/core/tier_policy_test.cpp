@@ -204,7 +204,7 @@ int main() {
                     CHECK(h.main + h.peer + h.ram + h.file == 384);
                     CHECK(h.main >= 0 && h.peer >= 0 && h.ram >= 0 && h.file >= 0);
                     // every rank has one place and the places hold what the plan says
-                    int n[4] = {0, 0, 0, 0};
+                    int n[5] = {0, 0, 0, 0, 0};
                     for (int r = 0; r < 384; ++r) ++n[(int) place_of_rank(h, 59, r)];
                     CHECK(n[(int) Place::Main] == h.main && n[(int) Place::Peer] == h.peer &&
                           n[(int) Place::Ram] == h.ram && n[(int) Place::File] == h.file);
