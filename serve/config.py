@@ -83,6 +83,8 @@ def split_engine_extras(extras: list[str]) -> list[str]:
 ENGINE_VALUE_FORMS = {k: flag_table.facts(e)["parts"] for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "two"}
 # the engine flags that take one value or a comma-separated list (form "list"): a config list is joined with commas
 ENGINE_COMMA_LISTS = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "list")
+# the engine flags that repeat (action "append"): a config list adds one occurrence of the flag per item
+ENGINE_REPEATABLE = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("action") == "append")
 
 
 def engine_words(key: str, value) -> list[str]:
@@ -90,11 +92,18 @@ def engine_words(key: str, value) -> list[str]:
 
     Booleans toggle switches. Strings and numbers take one word. Lists must
     match the flag's argument count or supply nonnegative integers joined by commas.
+    A repeatable flag takes a list of strings: one occurrence of the flag per item.
     """
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
     if isinstance(value, bool):
+        if name in ENGINE_REPEATABLE:
+            raise ValueError(f"engine.{key}: expected a string or a list of non-empty strings, not {value!r}")
         return [flag] if value else []
+    if name in ENGINE_REPEATABLE and isinstance(value, list):
+        if not value or not all(isinstance(x, str) and x.strip() != "" for x in value):
+            raise ValueError(f"engine.{key}: expected a string or a list of non-empty strings, not {value!r}")
+        return [word for item in value for word in (flag, item)]
     if name in ENGINE_COMMA_LISTS and isinstance(value, list):
         if not value or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in value):
             raise ValueError(f"engine.{key}: expected a nonnegative integer or list of nonnegative integers, not {value!r}")

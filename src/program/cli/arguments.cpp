@@ -10,6 +10,7 @@
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
+#include "basalt/platform/socket.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
 
@@ -102,7 +103,26 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         break;
     }
     case Flag::pool_workers: o.pool_workers = (int) v.number; o.pool_workers_given = true; break;
-    case Flag::remote_peer: o.remote_peers.push_back(text); break;
+    case Flag::remote_peer: {
+        // refused here rather than at the first connect: the console's XPEER line is space-separated, so an
+        // address carrying whitespace would read as a peer that never showed up at all
+        if (text.find_first_of(" \t\r\n") != std::string::npos) {
+            basalt::log::error("basalt", "--remote-peer needs a HOST:PORT address without whitespace: '%s'", text.c_str());
+            return 2;
+        }
+        std::string host;
+        uint16_t port = 0;
+        if (!platform::split_address(text, host, port)) {
+            basalt::log::error("basalt", "--remote-peer needs a HOST:PORT address: '%s'", text.c_str());
+            return 2;
+        }
+        if (port == 0) {
+            basalt::log::error("basalt", "--remote-peer needs a port above 0: '%s'", text.c_str());
+            return 2;
+        }
+        o.remote_peers.push_back(text);
+        break;
+    }
     case Flag::remote_mode: o.remote_mode = text; break;
     case Flag::remote_share: o.remote_share = (float) v.number; break;
     case Flag::remote_timeout_ms: o.remote_timeout_ms = (int) v.number; break;

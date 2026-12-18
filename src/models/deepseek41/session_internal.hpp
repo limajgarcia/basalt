@@ -177,6 +177,7 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     double off_card_expert_share() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
+    std::vector<remote::PeerStats> remote_stats() const override;
     std::string info_words() const override;
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;

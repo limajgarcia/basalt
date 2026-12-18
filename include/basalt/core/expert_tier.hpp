@@ -428,6 +428,11 @@ public:
     int64_t offloaded() const { return fetched_ + peer_hits_; }
     /// Of the CPU's, those read from the file.
     int64_t file_lookups() const { return file_hits_; }
+    /// Of the lookups, those a remote expert peer computed (also in lookups()).
+    int64_t remote_lookups() const { return remote_hits_; }
+    /// The remote peers' telemetry (remote/client.hpp PeerStats), one per peer in the order they were given; empty
+    /// without remote peers. What the console's XPEER lines and the server's remote_peers figures read.
+    std::vector<remote::PeerStats> remote_stats() const;
     /// True when every expert of every layer in this tier currently resides on the main card.
     bool all_on_main() const;
     /// The experts only the file holds.

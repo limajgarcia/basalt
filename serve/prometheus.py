@@ -345,11 +345,25 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
 
         lookups = p.get("expert_lookups")
         if isinstance(lookups, dict):
-            for tier in ("vram", "peer", "ram", "ssd"):
+            for tier in ("vram", "peer", "ram", "remote", "ssd"):
                 if lookups.get(tier) is not None:
                     b.add("basalt_expert_lookups_total", "counter",
                           "Total routed expert lookups served by tier since the engine started.",
                           ml + [("tier", tier)], int(lookups[tier]))
+
+        # ---- remote peers (the engine's XPEER lines): one set of samples per connected device ----
+        for peer in m.get("remote_peers") or []:
+            pl = ml + [("address", str(peer.get("address") or ""))]
+            b.add("basalt_remote_peer_alive", "gauge", "Whether the remote peer is connected (1) or not (0).",
+                  pl, 1 if peer.get("alive") else 0)
+            b.add("basalt_remote_peer_stored_bytes", "gauge", "Bytes of expert data the remote peer holds.",
+                  pl, int(peer.get("stored_bytes") or 0))
+            b.add("basalt_remote_peer_rows_total", "counter",
+                  "Expert rows the remote peer has computed since the engine started.",
+                  pl, int(peer.get("rows") or 0))
+            if peer.get("avg_ms") is not None:
+                b.add("basalt_remote_peer_avg_batch_ms", "gauge",
+                      "The remote peer's mean batch time in milliseconds.", pl, float(peer["avg_ms"]))
 
         accept_pos = p.get("accept_pos")
         if accept_pos:

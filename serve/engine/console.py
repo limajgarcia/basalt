@@ -1,19 +1,26 @@
 """The engine's console lines, sent once the server asks with STATS (src/program/serve/console_stats.hpp), and what
 /slots and /metrics show of them.
 
-    XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,...
-        the counts of the slot's current or last request run, from its start
+    XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <remote> <accepted>/<offered>,...
+        the counts of the slot's current or last request run, from its start; `remote` is the part of `lookups` the
+        remote peers served (the engine's lookups() already counts them: it is a part of the total, not a share added
+        on top; a line from an engine that does not count them yet reads 0)
     XMAP <kind> <total> <homes> <routed>,...
         the map's cells (576, or one per pair when fewer): one home digit per cell (0 VRAM, 1 peer card, 2 RAM,
-        3 file) and its lookups since the last XMAP line.  kind "experts": a cell is a slice of the model's
-        (layer, expert) pairs, its home the slowest tier serving over a quarter of its lookups; kind "weights" (a
-        dense model): a slice of the layers' weight bytes, its home where most of them live, all counts 0
+        3 remote peer, 4 file) and its lookups since the last XMAP line.  kind "experts": a cell is a slice of the
+        model's (layer, expert) pairs, its home the slowest tier serving over a quarter of its lookups; kind
+        "weights" (a dense model): a slice of the layers' weight bytes, its home where most of them live, all
+        counts 0
     XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
         decode_tokens=... last=... slots=...
         the decode-gap warnings (src/program/serve/decode_gaps.hpp): the over-bar gap counts by cause, the latest
         gaps and the last gap of every slot, at most once a second.
         decode_busy_s and decode_tokens cover the decode windows only (not prompt reads, not a solo request's
         first window): both count the very same windows.
+    XPEER <idx> <address> <alive> <isa> <workers> <avail_bytes> <stored_bytes> <experts_held> <rtt_ms> <batches>
+        <rows> <avg_ms> <last_ms>
+        one line per remote peer (the engine's RemoteExpertClient): its state and its decode figures, rtt_ms,
+        avg_ms and last_ms "-" when not measured (avg_ms and last_ms while the peer ran no batch).
 """
 from __future__ import annotations
 
@@ -22,27 +29,57 @@ import re
 import threading
 import time
 
-LINES = ("XSLOT ", "XMAP ", "XGAP ")
+LINES = ("XSLOT ", "XMAP ", "XGAP ", "XPEER ")
 HISTORY = 60            # seconds of tokens per window kept per slot
 RATE_SPAN_S = 2.0       # the lookup rates are over the lines of the last seconds
 STALE_S = 2.5           # no line for this long: no window runs (a prompt read, or idle), the rates are 0
 RATE_MAP_S = 1.0        # the expert map's lookups a second are over about this many seconds of XMAP lines
 DECAY = 0.85            # a sampled expert's recent lookups fade by this much a second
 
-COUNTS = ("windows", "tokens", "hits", "lookups", "offloaded", "files")
+COUNTS = ("windows", "tokens", "hits", "lookups", "offloaded", "files", "remote")
 
 GAP_COUNTS = ("window_gpu", "cpu_offload", "kv", "emit", "idle", "command", "other")
 
+PEER_ISAS = ("avx512", "avx2", "neon", "scalar")
+
 
 def parse_xslot(line: str) -> tuple[int, dict] | None:
-    """An XSLOT line as (slot, counts); None when it is not one."""
+    """An XSLOT line as (slot, counts); None when it is not one.  `remote` counts the lookups remote peers served;
+    a line from an engine that does not count them yet (no field between `files` and the drafts) reads 0."""
     f = line.split()
     if len(f) < 9 or f[0] != "XSLOT":
         return None
     try:
-        counts = dict(zip(COUNTS, (int(x) for x in f[2:8])))
-        accept = [] if f[8] == "-" else [tuple(int(v) for v in p.split("/")) for p in f[8].split(",")]
+        counts = dict(zip(COUNTS[:6], (int(x) for x in f[2:8])))
+        if len(f) >= 10:
+            counts["remote"] = int(f[8])
+            drafts = f[9]
+        else:
+            counts["remote"] = 0
+            drafts = f[8]
+        accept = [] if drafts == "-" else [tuple(int(v) for v in p.split("/")) for p in drafts.split(",")]
         return int(f[1]), {**counts, "accept": accept}
+    except ValueError:
+        return None
+
+
+def parse_xpeer(line: str) -> dict | None:
+    """An XPEER line as its fields, `alive` a bool and the unmeasured times (`-`) None; None when it is not one, a
+    field does not parse, `alive` is neither 0 nor 1 or `isa` is not one of PEER_ISAS."""
+    f = line.split()
+    if len(f) < 14 or f[0] != "XPEER":
+        return None
+    try:
+        alive = int(f[3])
+        if alive not in (0, 1):
+            return None
+        if f[4] not in PEER_ISAS:
+            return None
+        ms = lambda s: None if s == "-" else float(s)                    # noqa: E731
+        return {"idx": int(f[1]), "address": f[2], "alive": bool(alive), "isa": f[4],
+                "workers": int(f[5]), "avail_bytes": int(f[6]), "stored_bytes": int(f[7]),
+                "experts_held": int(f[8]), "rtt_ms": ms(f[9]), "batches": int(f[10]), "rows": int(f[11]),
+                "avg_ms": ms(f[12]), "last_ms": ms(f[13])}
     except ValueError:
         return None
 
@@ -107,8 +144,8 @@ def parse_xgap(line: str) -> dict | None:
 
 
 class ConsoleLines:
-    """The latest XSLOT counts of each slot, the recent deltas behind their rates, the expert map and the latest
-    XGAP."""
+    """The latest XSLOT counts of each slot, the recent deltas behind their rates, the expert map, the latest
+    XGAP and the remote peers' latest XPEER lines."""
 
     def __init__(self, clock=time.time):
         self.clock = clock
@@ -119,12 +156,14 @@ class ConsoleLines:
         self.per_s: dict[int, collections.deque] = {}       # slot -> (second, d tokens, d windows)
         self.map: dict | None = None
         self.gap: tuple[dict, float] | None = None       # the latest XGAP and the time it was received
-        self._expert_totals = {"vram": 0, "peer": 0, "ram": 0, "ssd": 0}
+        self.peers: dict[int, tuple[float, dict]] = {}       # peer idx -> (time received, its latest XPEER fields)
+        self.peer_rows: dict[int, collections.deque] = {}    # peer idx -> (time, its cumulative rows) samples
+        self._expert_totals = {"vram": 0, "peer": 0, "ram": 0, "remote": 0, "ssd": 0}
         self._has_expert_lookups = False
         self._accept_pos: list[list[int]] = []           # [accepted, offered] per 0-based draft position
 
     def feed(self, line: str) -> bool:
-        """Take an XSLOT, XMAP or XGAP line; False for any other line."""
+        """Take an XSLOT, XMAP, XGAP or XPEER line; False for any other line."""
         if not line.startswith(LINES):
             return False
         now = self.clock()
@@ -136,12 +175,21 @@ class ConsoleLines:
             got = parse_xmap(line)
             if got is not None:
                 self._map(*got, now)
+        elif line.startswith("XPEER "):
+            got = parse_xpeer(line)
+            if got is not None:
+                self._peer(got, now)
         else:
             got = parse_xgap(line)
             if got is not None:
                 with self.lock:
                     self.gap = (got, now)
         return True
+
+    def _peer(self, p: dict, now: float) -> None:
+        with self.lock:
+            self.peers[p["idx"]] = (now, p)
+            self.peer_rows.setdefault(p["idx"], collections.deque(maxlen=16)).append((now, p["rows"]))
 
     def _slot(self, b: int, c: dict, now: float) -> None:
         with self.lock:
@@ -156,12 +204,13 @@ class ConsoleLines:
             else:
                 runs[-1] = (runs[-1][0], c)
             d = {k: max(0, c[k] - prev[k]) for k in COUNTS}
-            if d["lookups"] + d["offloaded"] > 0:
+            if d["lookups"] + d["offloaded"] + d["remote"] > 0:
                 self._has_expert_lookups = True
-                miss = max(0, d["lookups"] - d["hits"])
+                miss = max(0, d["lookups"] - d["hits"] - d["remote"])   # the local misses: lookups counts the remote share too
                 ssd = min(d["files"], miss)
                 self._expert_totals["vram"] += d["hits"]
                 self._expert_totals["peer"] += d["offloaded"]
+                self._expert_totals["remote"] += d["remote"]
                 self._expert_totals["ssd"] += ssd
                 self._expert_totals["ram"] += max(0, miss - ssd)
             acc = c.get("accept") or ()
@@ -224,22 +273,59 @@ class ConsoleLines:
 
     @staticmethod
     def _hit(c: dict, deltas: list, now: float) -> dict | None:
+        # the engine's `lookups` already counts the remote peers' share (ExpertTier::lookups()): routed is the total
+        # of the routed lookups, and the four shares below partition it exactly - no count lands in two buckets
         routed = c["lookups"] + c["offloaded"]
         if routed <= 0:
             return None                         # a dense model, or no window yet
-        cpu = c["lookups"] - c["hits"]
+        cpu = c["lookups"] - c["hits"] - c.get("remote", 0)
         out = {"vram": round(c["hits"] / routed, 3), "peer": round(c["offloaded"] / routed, 3),
-               "cpu": round(cpu / routed, 3), "lookups_s": None, "peer_s": None, "ram_s": None}
+               "cpu": round(cpu / routed, 3), "remote": round(c.get("remote", 0) / routed, 3),
+               "lookups_s": None, "peer_s": None, "ram_s": None, "remote_s": None}
         recent = [(t, d) for t, d in deltas if now - t <= RATE_SPAN_S]
         if deltas and now - deltas[-1][0] > STALE_S:
-            out.update(lookups_s=0, peer_s=0, ram_s=0)          # the slot's windows stopped
+            out.update(lookups_s=0, peer_s=0, ram_s=0, remote_s=0)        # the slot's windows stopped
         elif len(recent) >= 2:
             span = recent[-1][0] - recent[0][0]
             if span > 0:
-                d = {k: sum(x[1][k] for x in recent[1:]) for k in ("hits", "lookups", "offloaded")}
+                d = {k: sum(x[1][k] for x in recent[1:]) for k in ("hits", "lookups", "offloaded", "remote")}
                 out.update(lookups_s=round((d["lookups"] + d["offloaded"]) / span),
-                           peer_s=round(d["offloaded"] / span), ram_s=round((d["lookups"] - d["hits"]) / span))
+                           peer_s=round(d["offloaded"] / span),
+                           ram_s=round((d["lookups"] - d["hits"] - d["remote"]) / span),
+                           remote_s=round(d["remote"] / span))
         return out
+
+    def remote_peers(self) -> list[dict]:
+        """The remote peers of the latest XPEER lines, by index: each one's state and decode figures, its rows a
+        second over the lines of about the last second (`rows_s`) and its share of all peers' rows (`pct`).  A peer
+        that has sent no line for STALE_S is gone (it disconnected, or the engine dropped it)."""
+        now = self.clock()
+        with self.lock:
+            for idx in [i for i, (t, _) in self.peers.items() if now - t > STALE_S]:
+                del self.peers[idx]
+                self.peer_rows.pop(idx, None)
+            peers = sorted((p for _, p in self.peers.values()), key=lambda p: p["idx"])
+            rows = {idx: list(q) for idx, q in self.peer_rows.items()}
+        total = sum(p["rows"] for p in peers)
+        return [{"address": p["address"], "isa": p["isa"], "alive": p["alive"], "workers": p["workers"],
+                 "avail_bytes": p["avail_bytes"], "stored_bytes": p["stored_bytes"],
+                 "experts_held": p["experts_held"], "rtt_ms": p["rtt_ms"], "avg_ms": p["avg_ms"],
+                 "last_ms": p["last_ms"], "batches": p["batches"], "rows": p["rows"],
+                 "rows_s": self._rows_s(rows.get(p["idx"]) or [], now),
+                 "pct": round(p["rows"] * 100 / total, 1) if total else 0.0} for p in peers]
+
+    @staticmethod
+    def _rows_s(samples: list, now: float) -> float:
+        """One peer's rows a second over its lines of about the last second: walked back from the latest line until
+        they cover RATE_MAP_S, exactly as the expert map's XMAP rate is; 0 on a single line, no line lately, or a
+        peer whose rows restarted below the sample the walk stopped at."""
+        if not samples or now - samples[-1][0] > STALE_S:
+            return 0.0
+        i, span = len(samples) - 1, 0.0
+        while i > 0 and span < RATE_MAP_S:
+            span += samples[i][0] - samples[i - 1][0]
+            i -= 1
+        return round(max(0, samples[-1][1] - samples[i][1]) / span, 2) if span > 0 else 0.0
 
     def expert_map(self) -> dict | None:
         """The map's sample: each expert's home, its lookups a second lately and a count of its recent lookups that

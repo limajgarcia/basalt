@@ -47,25 +47,6 @@ void wsa_init() {
 }
 #endif
 
-/// "host:port" -> (host, port); false when the port is missing or not a number in range.
-bool split_address(const std::string& host_port, std::string& host, uint16_t& port) {
-    const size_t colon = host_port.rfind(':');
-    if (colon == std::string::npos || colon + 1 >= host_port.size()) return false;
-    host = host_port.substr(0, colon);
-    if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
-        host = host.substr(1, host.size() - 2);   // "[::1]:9100" names the same address as "::1"; getaddrinfo wants it bare
-    const std::string ps = host_port.substr(colon + 1);
-    if (ps.empty() || ps.size() > 5) return false;
-    uint32_t v = 0;
-    for (char c : ps) {
-        if (c < '0' || c > '9') return false;
-        v = v * 10 + (uint32_t) (c - '0');
-    }
-    if (v > 65535) return false;
-    port = (uint16_t) v;
-    return true;
-}
-
 std::string last_error() {
 #if defined(_WIN32)
     const int e = WSAGetLastError();
@@ -184,6 +165,27 @@ bool poll_one(uintptr_t h, short events, int timeout_ms) {
 }
 
 }  // namespace
+
+/// "HOST:PORT" -> (host, port): the last colon separates, "[…]" brackets an IPv6 host, and the port is one to
+/// five digits no greater than 65535. False when that shape is wrong. Declared in the header because connect()
+/// and listen() read it and the CLI checks a --remote-peer address with it.
+bool split_address(const std::string& host_port, std::string& host, uint16_t& port) {
+    const size_t colon = host_port.rfind(':');
+    if (colon == std::string::npos || colon + 1 >= host_port.size()) return false;
+    host = host_port.substr(0, colon);
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
+        host = host.substr(1, host.size() - 2);   // "[::1]:9100" names the same address as "::1"; getaddrinfo wants it bare
+    const std::string ps = host_port.substr(colon + 1);
+    if (ps.empty() || ps.size() > 5) return false;
+    uint32_t v = 0;
+    for (char c : ps) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (uint32_t) (c - '0');
+    }
+    if (v > 65535) return false;
+    port = (uint16_t) v;
+    return true;
+}
 
 TcpStream::TcpStream() : h_(kNone) {}
 

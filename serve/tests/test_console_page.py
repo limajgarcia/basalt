@@ -838,3 +838,141 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
                 "cost_cache_hit_per_million": 0.75,
             },
         }])
+
+
+REMOTE_HARNESS = r"""
+const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
+const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
+// the page's elements, each one remembering what the drawing writes into it
+const made = new Map();
+const rec = sel => {
+  if (!made.has(sel)) {
+    const chain = () => new Proxy(function () {}, { get: (t, k) => typeof k === "symbol" ? undefined : chain(), set: () => true, apply: () => chain() });
+    const e = { innerHTML: "", title: "", hidden: false, textContent: "", style: {}, dataset: {},
+                classList: { toggle() {}, add() {}, remove() {} }, addEventListener() {},
+                querySelectorAll: () => [], querySelector: () => rec(sel + " >"), getContext: () => chain() };
+    e.lastElementChild = e;
+    made.set(sel, e);
+  }
+  return made.get(sel);
+};
+const ctx = { document: { querySelector: sel => rec(sel), addEventListener() {}, createElement: () => rec("<made>"), hidden: false },
+  sessionStorage: { getItem: () => null, setItem() {} }, location: { hash: "", host: "" }, fetch: () => new Promise(() => {}),
+  ResizeObserver: class { observe() {} }, matchMedia: () => ({ matches: false }), requestAnimationFrame() {}, setTimeout() {},
+  clearTimeout() {}, performance: { now: () => 0 }, devicePixelRatio: 1, window: { addEventListener() {} }, console,
+  AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } }, TextDecoder };
+// app.js resolves UI strings through BTI18N; give the vm the English dictionary, as the page harnesses above do
+const enCtx = { window: {} };
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "i18n-en.js"), "utf8"), enCtx);
+const en = enCtx.window.BASALT_LOCALES.en;
+ctx.BTI18N = {
+  t: (key, params) => {
+    let s = en.strings[key] || key;
+    if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
+    return s;
+  },
+  stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
+  num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+  date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
+  tag: "en-US", lang: "en", onChange() {}, apply() {},
+};
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrapApp(process.argv[2]) + `
+  M = input.state;
+  drawExperts(input.eng, input.req, 0);
+  drawHw(M.hardware, M.hardware_static || {}, M.history || {}, M.engine);
+  drawTabs(M.live, [], M.slots, 4, M.hardware.gpus);
+  globalThis.out = { tiers: TIERS,
+    v: __cap("#exp-v"), leg: __cap("#exp-leg"), tabs: __cap("#tabs"), hw: __cap("#p-hw"),
+    card: slotCard(M.slots[0], [], [], 100, "full", { hit: true, cols: "1fr" }) };`,
+  Object.assign(ctx, { input, made, __cap: sel => made.get(sel) ? made.get(sel).innerHTML : "" }));
+process.stdout.write(JSON.stringify(ctx.out));
+"""
+
+
+@unittest.skipUnless(NODE, "needs node")
+class RemotePeerRendering(unittest.TestCase):
+    """The remote peers' figures as the page draws them: the Experts legend's Remote share and peer badge, the
+    hardware tab's badge, and the Remote Peers card — one live peer with an AVX-512 box and one gone."""
+
+    GPU = {k: None for k in GPU_KEYS} | {"index": 0, "name": "NVIDIA GeForce RTX 5070 Ti",
+                                         "mem_used": 16642998272, "mem_total": 17179869184,
+                                         "pcie_gen": 5, "pcie_width": 16, "util": 55, "power": 180,
+                                         "power_limit": 300, "temp": 62}
+
+    def render(self, state, eng, req):
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+            f.write(REMOTE_HARNESS)
+        self.addCleanup(os.unlink, f.name)
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")],
+                           input=json.dumps({"state": state, "eng": eng, "req": req}),
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def state_with_peers(self):
+        """One live peer on an AVX-512 box and one gone, in the state the server streams."""
+        return {
+            "engine": {"model": "M", "max_context": 262144, "spill": None},
+            "live": {"state": "generating", "queued": 0, "slots": {"total": 4, "active": 1}},
+            "slots": [{"id": 0, "is_processing": True,
+                       "hit": {"vram": 0.788, "peer": 0.091, "cpu": 0.061, "remote": 0.061,
+                               "lookups_s": 100, "peer_s": 10, "ram_s": 20, "remote_s": 30}}],
+            "remote_peers": [
+                {"address": "192.168.1.50:19100", "isa": "avx512", "alive": True, "workers": 8,
+                 "avail_bytes": 137438953472, "stored_bytes": 34359738368, "experts_held": 12,
+                 "rtt_ms": 0.42, "avg_ms": 6.1, "last_ms": 5.8, "batches": 2800, "rows": 17160,
+                 "rows_s": 220.0, "pct": 100.0},
+                {"address": "192.168.1.51:19100", "isa": "scalar", "alive": False, "workers": 4,
+                 "avail_bytes": 68719476736, "stored_bytes": 0, "experts_held": 0,
+                 "rtt_ms": None, "avg_ms": None, "last_ms": None, "batches": 0, "rows": 0,
+                 "rows_s": 0.0, "pct": 0.0}],
+            "hardware": {"gpus": [self.GPU], "ram_used": 60129542144, "ram_total": 137438953472,
+                         "ram_cached": 34359738368,
+                         "ram_parts": {"experts": 34359738368, "page_cache": 17179869184, "other": 8598650880},
+                         "cpu_ccd": None},
+            "hardware_static": {"gpus": []},
+            "history": {},
+            "started": 1765000000,
+            "experts_map": None,
+        }
+
+    def test_the_remote_peers_draw_in_the_legend_the_tab_badge_and_the_card(self):
+        out = self.render(self.state_with_peers(), {"spill": None},
+                          {"slot": 0, "hit_rate": 0.6, "pcie_share": 0.15, "ssd_share": None})
+        # home 3 is the remote tier, home 4 the file tier; the legend splits the last request's lookups
+        self.assertEqual(out["tiers"], ["t0", "t1", "t2", "t4", "t3"])
+        self.assertIn("47.3", out["v"])   # the hit 0.6 less the 0.15 peer and 0.061 remote shares
+        self.assertIn("VRAM", out["v"])
+        for s in ("Over PCIe", "15.0%", "CPU", "31.6%", "Remote", "6.1%", "2 peers"):
+            self.assertIn(s, out["leg"])
+        # the hardware tab's badge counts the GPUs and the connected peers
+        self.assertIn("1 GPU · 2 remote", out["tabs"])
+        # the card: the live peer in full, the gone one reduced to what is still known. The markup goes first:
+        # the workers cell keeps its unit in a span, so the text reads "8 threads" only once the tags are gone
+        hw = re.sub(r"<[^>]+>", "", out["hw"])
+        for s in ("Remote Peers", "192.168.1.50:19100", "AVX-512", "Online", "8 threads",
+                  "32.0 / 128.0 GiB (12 experts)", "0.42 ms RTT · 6.1 ms/batch",
+                  "17,160 experts (100.0%) · 220 exp/s",
+                  "192.168.1.51:19100", "scalar", "Offline", "4 threads",
+                  "0.0 / 64.0 GiB (0 experts)", "0 experts (0.0%) · 0 exp/s"):
+            self.assertIn(s, hw)
+        # the slot's own expert bar carries the remote share as a fourth segment, so it still fills to the whole
+        self.assertIn("--t-remote", out["card"])
+
+    def test_the_remote_row_stays_hidden_without_peers_and_without_remote_hits(self):
+        """A local-only MoE run reports remote: 0.0 in every slot's hit dict: the legend's Remote row is for a
+        deployment that has peers or remote hits, not for a share that is always zero."""
+        state = self.state_with_peers()
+        state["remote_peers"] = []
+        state["slots"][0]["hit"]["remote"] = 0.0
+        state["slots"][0]["hit"]["remote_s"] = 0
+        out = self.render(state, {"spill": None},
+                          {"slot": 0, "hit_rate": 0.6, "pcie_share": 0.15, "ssd_share": None})
+        self.assertNotIn("Remote", out["leg"])
+        self.assertNotIn("remote", out["tabs"])       # the tab badge counts GPUs alone
+        self.assertNotIn("Remote Peers", out["hw"])   # the card stays hidden with no peers
+        self.assertIn("Over PCIe", out["leg"])       # the legend still draws, without the Remote row
+        self.assertIn("VRAM", out["v"])              # the big figure is the VRAM share
+        self.assertIn("51.0", out["v"])              # the hit 0.6 less the 0.15 peer: remote is zero

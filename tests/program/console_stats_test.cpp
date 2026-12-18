@@ -22,24 +22,25 @@ void slot_counts() {
     ConsoleStats s;
     s.on = true;
     // a solo window of slot 0: 3 drafts, 2 kept, 3 tokens sent; its lookups are its own
-    s.lookups_begin({0, 0, 0, 0});
+    s.lookups_begin({0, 0, 0, 0, 0});
     s.window(0, 3, 2, 3);
-    s.lookups_end({8, 10, 2, 1});
+    s.lookups_end({8, 10, 2, 1, 1});
     // a round of slots 0 and 2: both get its lookups
-    s.lookups_begin({8, 10, 2, 1});
+    s.lookups_begin({8, 10, 2, 1, 1});
     s.window(0, 2, 2, 3);
     s.window(2, 1, 0, 1);
-    s.lookups_end({14, 20, 2, 1});
+    s.lookups_end({14, 20, 2, 1, 3});
     const SlotTally* a = s.slot(0);
     const SlotTally* c = s.slot(2);
     CHECK(a && c && s.slot(1) && s.slot(1)->windows == 0);
     CHECK(a->windows == 2 && a->tokens == 6 && a->positions == 3);
     CHECK(a->offered[0] == 2 && a->offered[1] == 2 && a->offered[2] == 1);
     CHECK(a->accepted[0] == 2 && a->accepted[1] == 2 && a->accepted[2] == 0);
-    CHECK(a->look.hits == 14 && a->look.lookups == 20 && a->look.offloaded == 2 && a->look.files == 1);
-    CHECK(c->look.hits == 6 && c->look.lookups == 10 && c->look.offloaded == 0 && c->windows == 1);
-    CHECK(s.slot_line(0) == "XSLOT 0 2 6 14 20 2 1 2/2,2/2,0/1\n");
-    CHECK(s.slot_line(2) == "XSLOT 2 1 1 6 10 0 0 0/1\n");
+    CHECK(a->look.hits == 14 && a->look.lookups == 20 && a->look.offloaded == 2 && a->look.files == 1 &&
+          a->look.remote == 3);
+    CHECK(c->look.hits == 6 && c->look.lookups == 10 && c->look.offloaded == 0 && c->look.remote == 2 && c->windows == 1);
+    CHECK(s.slot_line(0) == "XSLOT 0 2 6 14 20 2 1 3 2/2,2/2,0/1\n");
+    CHECK(s.slot_line(2) == "XSLOT 2 1 1 6 10 0 0 2 0/1\n");
     // the lines of the slots that moved, once
     const std::string lines = s.slot_lines();
     CHECK(lines == s.slot_line(0) + s.slot_line(1) + s.slot_line(2) || lines == s.slot_line(0) + s.slot_line(2));
@@ -47,7 +48,7 @@ void slot_counts() {
     // a request starts in slot 0: from zero, and its line goes out
     s.start(0);
     CHECK(s.slot(0)->windows == 0 && s.slot(0)->positions == 0);
-    CHECK(s.slot_lines() == "XSLOT 0 0 0 0 0 0 0 -\n");
+    CHECK(s.slot_lines() == "XSLOT 0 0 0 0 0 0 0 0 -\n");
     // accepted never above offered, positions past the table clipped
     s.window(0, 40, 50, 41);
     CHECK(s.slot(0)->positions == SlotTally::kPositions && s.slot(0)->accepted[SlotTally::kPositions - 1] == 1);
@@ -69,7 +70,40 @@ void timing() {
 
 void map_line() {
     CHECK(ConsoleStats::map_line("experts", 20480, {0, 1, 2, 3}, {5, 0, 1, 2}) == "XMAP experts 20480 0123 5,0,1,2\n");
+    CHECK(ConsoleStats::map_line("experts", 20480, {0, 1, 2, 3, 4}, {5, 0, 1, 2, 3}) == "XMAP experts 20480 01234 5,0,1,2,3\n");
     CHECK(ConsoleStats::map_line("weights", 900, {0, 1}, {0, 0}) == "XMAP weights 900 01 0,0\n");
+}
+
+void peer_line() {
+    using basalt::remote::PeerStats;
+    PeerStats s;
+    s.address = "192.168.1.50:19100";
+    s.isa = "avx2";
+    s.alive = true;
+    s.workers = 4;
+    s.avail_bytes = 17179869184ull;   // 16 GiB
+    s.stored_bytes = 16106127360ull;  // 15 GiB
+    s.experts_held = 128;
+    s.rtt_ms = 0.35;
+    s.batches = 10;
+    s.rows = 1178;
+    s.avg_ms = 6.25;
+    s.last_ms = 6.5;
+    CHECK(ConsoleStats::peer_line(0, s) ==
+          "XPEER 0 192.168.1.50:19100 1 avx2 4 17179869184 16106127360 128 0.35 10 1178 6.25 6.50\n");
+    // a peer that died before the handshake measured nothing: "-" for the ping and the batches' times
+    PeerStats d;
+    d.address = "10.0.0.9:19100";
+    d.isa = "scalar";
+    CHECK(ConsoleStats::peer_line(1, d) == "XPEER 1 10.0.0.9:19100 0 scalar 0 0 0 0 - 0 0 - -\n");
+    // connected, no batch yet: the ping measured, the batches' times "-"
+    PeerStats p;
+    p.address = "127.0.0.1:19100";
+    p.isa = "neon";
+    p.alive = true;
+    p.workers = 8;
+    p.rtt_ms = 1.5;
+    CHECK(ConsoleStats::peer_line(2, p) == "XPEER 2 127.0.0.1:19100 1 neon 8 0 0 0 1.50 0 0 - -\n");
 }
 
 void clusters() {
@@ -105,7 +139,7 @@ void clusters() {
 
     // a cell's home: the slowest tier serving over a quarter of its lookups
     const uint8_t V = (uint8_t) ExpertHome::Vram, P = (uint8_t) ExpertHome::Peer, M = (uint8_t) ExpertHome::Ram,
-                  F = (uint8_t) ExpertHome::File;
+                  R = (uint8_t) ExpertHome::Remote, F = (uint8_t) ExpertHome::File;
     {   // 4 pairs, one cell each: every pair in VRAM -> VRAM
         basalt::core::expert_map_build({V, V, V, V}, {5, 5, 5, 5}, h, r);
         CHECK(h.size() == 4 && h[0] == V && h[3] == V && r[1] == 5);
@@ -126,13 +160,23 @@ void clusters() {
         basalt::core::expert_map_build(home, look, h, r);
         CHECK(h[1] == F);
     }
+    {   // a remote peer's experts are their own tier: 70% of the lookups in Remote over VRAM's 30% -> Remote
+        std::vector<uint8_t> home(1152, V);
+        home[1] = R;
+        std::vector<uint32_t> look(1152, 0);
+        look[0] = 30; look[1] = 70;
+        basalt::core::expert_map_build(home, look, h, r);
+        CHECK(h[0] == R && r[0] == 100);
+    }
     {   // an idle cell falls back to its experts' shares: 1 of 2 in RAM is over a quarter; 1 of 8 is not
         std::vector<uint8_t> home(576 * 8, V);
         home[0] = V; home[1] = M;          // cell 0: 1 RAM of 8 pairs
         for (int p = 8; p < 12; ++p) home[(size_t) p] = M;   // cell 1: 4 RAM of 8
         for (int p = 16; p < 24; ++p) home[(size_t) p] = (p < 20 ? V : F);   // cell 2: 4 VRAM, 4 file
+        for (int p = 8 * 9; p < 8 * 9 + 8; ++p) home[(size_t) p] = (p < 8 * 9 + 4 ? V : R);   // cell 9: 4 VRAM, 4 remote
         basalt::core::expert_map_build(home, {}, h, r);
         CHECK(h[0] == V && h[1] == M && h[2] == F);
+        CHECK(h[9] == R);
         CHECK(r[0] == 0 && r[1] == 0);
     }
     {   // 1000 pairs: cell c is [floor(c * 1000 / 576), ...): cell 575 is [998, 1000)
@@ -156,8 +200,8 @@ void weight_slices() {
     // a cell over a boundary: most of its bytes decide, a tie goes to the slower tier
     basalt::core::weight_map_build({2, 2}, {0, 2}, h, r);   // 4 bytes: 4 cells of 1 byte each, none straddles
     CHECK(h.size() == 4 && h[1] == 0 && h[2] == 2);
-    basalt::core::weight_map_build({1152, 576, 576}, {0, 0, 3}, h, r);   // cells of 4 bytes
-    CHECK(h[0] == 0 && h[288] == 0 && h[287] == 0 && h[575] == 3);
+    basalt::core::weight_map_build({1152, 576, 576}, {0, 0, 4}, h, r);   // cells of 4 bytes, the last layer on file (4)
+    CHECK(h[0] == 0 && h[288] == 0 && h[287] == 0 && h[575] == 4);
     basalt::core::weight_map_build({3, 3}, {0, 2}, h, r);   // 6 bytes: 6 cells; no tie: cell 3 is the second layer's
     CHECK(h.size() == 6 && h[2] == 0 && h[3] == 2);
     basalt::core::weight_map_build({}, {}, h, r);
@@ -170,6 +214,7 @@ int main() {
     slot_counts();
     timing();
     map_line();
+    peer_line();
     clusters();
     weight_slices();
     if (g_fail) return 1;

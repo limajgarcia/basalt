@@ -209,9 +209,18 @@ void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint3
     for (int l = 0; l < n_layers_; ++l)
         for (int e = 0; e < n_expert_; ++e) {
             const Source s = locate(l, e);
-            pair_home.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
+            const int64_t idx = (int64_t) l * n_expert_ + e;
+            pair_home.push_back((uint8_t) (s.dev              ? ExpertHome::Vram
+                                           : s.peer           ? ExpertHome::Peer
+                                           : s.pinned         ? ExpertHome::Ram
+                                           : remote_owner_[(size_t) idx] >= 0 ? ExpertHome::Remote
+                                                                              : ExpertHome::File));
         }
     map_.take(lookups);
+}
+
+std::vector<remote::PeerStats> ExpertTier::remote_stats() const {
+    return remote_ ? remote_->stats() : std::vector<remote::PeerStats>{};
 }
 
 ExpertTier::Source ExpertTier::locate(int layer, int e) const {

@@ -20,6 +20,9 @@ using Tiers = std::span<ExpertTier* const>;
 
 /// The tiers' lookups summed: the totals answer for the run.
 model::ModelSession::ExpertCounts tier_counts(Tiers tiers);
+/// Every tier's remote peers' telemetry, one figure per device: a split's tiers can share the same peers, and the
+/// entries of one address sum its batches, rows and held blobs (empty without remote peers).
+std::vector<remote::PeerStats> tier_remote_stats(Tiers tiers);
 /// Every card arena of every tier, a line each.
 std::vector<model::ModelSession::CardExperts> tier_cards(Tiers tiers);
 /// The server's expert map over the tiers' pairs in layer order; false when the session has no tier.

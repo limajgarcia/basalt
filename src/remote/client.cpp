@@ -23,6 +23,14 @@ uint64_t now_ns() {
         .count();
 }
 
+/// A HELLO_ACK's isa_flags as the XPEER line's ISA word: the highest set bit, or "scalar" when none is.
+const char* isa_name(uint32_t isa) {
+    if (isa & kIsaAvx512) return "avx512";
+    if (isa & kIsaAvx2) return "avx2";
+    if (isa & kIsaNeon) return "neon";
+    return "scalar";
+}
+
 }  // namespace
 
 RemoteExpertClient::RemoteExpertClient(std::vector<std::string> addresses, int timeout_ms)
@@ -116,6 +124,7 @@ bool RemoteExpertClient::hello(size_t pi, std::string& err) {
             return false;
         }
         p.n_workers = workers;
+        p.isa_flags = isa;
     }
     {
         const uint64_t t0 = now_ns();
@@ -219,6 +228,7 @@ bool RemoteExpertClient::queue_upload(size_t pi, UploadBlob up, std::string& err
         return false;
     }
     ++p.uploads_sent;
+    p.uploaded_bytes += up.blob.size();
     return true;
 }
 
@@ -414,6 +424,7 @@ void RemoteExpertClient::peer_loop(size_t pi) {
 
 bool RemoteExpertClient::serve_batch(size_t pi, Batch& b, std::string& err) {
     err.clear();
+    const uint64_t t0 = now_ns();   // the batch's round trip: out, the peer's compute, back and scattered
     if (!send_msg(pi, b.msg, err)) return false;
     MsgHeader h;
     std::vector<uint8_t> payload;
@@ -446,11 +457,43 @@ bool RemoteExpertClient::serve_batch(size_t pi, Batch& b, std::string& err) {
         }
         std::memcpy(b.rows[i], src, b.row_floats * sizeof(float));
     }
+    Peer& p = *peers_[(size_t) pi];
+    const uint64_t dt_us = (now_ns() - t0) / 1000;
+    p.batches_done.fetch_add(1, std::memory_order_relaxed);
+    p.rows_done.fetch_add(b.rows.size(), std::memory_order_relaxed);
+    p.total_batch_us.fetch_add(dt_us, std::memory_order_relaxed);
+    p.last_batch_us.store(dt_us, std::memory_order_relaxed);
     return true;
 }
 
 void RemoteExpertClient::zero_rows(Batch& b) const {
     for (float* row : b.rows) std::memset(row, 0, b.row_floats * sizeof(float));
+}
+
+std::vector<PeerStats> RemoteExpertClient::stats() const {
+    std::vector<PeerStats> out;
+    out.reserve(peers_.size());
+    for (const std::unique_ptr<Peer>& up : peers_) {
+        const Peer& p = *up;
+        PeerStats s;
+        s.address = p.address;
+        s.isa = isa_name(p.isa_flags);
+        s.alive = !p.dead;
+        s.workers = p.n_workers;
+        s.avail_bytes = p.avail_ram;
+        s.stored_bytes = p.uploaded_bytes;
+        s.experts_held = (int64_t) p.uploads_sent;
+        s.rtt_ms = p.rtt_ms;
+        const uint64_t batches = p.batches_done.load(std::memory_order_relaxed);
+        s.batches = batches;
+        s.rows = p.rows_done.load(std::memory_order_relaxed);
+        if (batches > 0) {
+            s.avg_ms = (double) p.total_batch_us.load(std::memory_order_relaxed) / (double) batches / 1000.0;
+            s.last_ms = (double) p.last_batch_us.load(std::memory_order_relaxed) / 1000.0;
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
 }
 
 }  // namespace basalt::remote

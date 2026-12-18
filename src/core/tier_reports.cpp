@@ -4,6 +4,8 @@
 #include "basalt/core/expert_map.hpp"
 #include "basalt/program/expert_spill.hpp"
 
+#include <algorithm>
+
 namespace basalt::core {
 
 model::ModelSession::ExpertCounts tier_counts(Tiers tiers) {
@@ -14,8 +16,34 @@ model::ModelSession::ExpertCounts tier_counts(Tiers tiers) {
         n.lookups += t->lookups();
         n.offloaded += t->offloaded();
         n.files += t->file_lookups();
+        n.remote += t->remote_lookups();
     }
     return n;
+}
+
+std::vector<remote::PeerStats> tier_remote_stats(Tiers tiers) {
+    std::vector<remote::PeerStats> out;
+    for (ExpertTier* t : tiers) {
+        if (!t) continue;
+        for (const remote::PeerStats& s : t->remote_stats()) {
+            auto it = std::find_if(out.begin(), out.end(),
+                                   [&s](const remote::PeerStats& o) { return o.address == s.address; });
+            if (it == out.end()) {   // a device this session has not seen before: its figures as they are
+                out.push_back(s);
+                continue;
+            }
+            remote::PeerStats& o = *it;   // a tier beside it shares the device: the work sums into one figure
+            const double total_ms = o.avg_ms * (double) o.batches + s.avg_ms * (double) s.batches;
+            o.alive = o.alive || s.alive;
+            o.batches += s.batches;
+            o.rows += s.rows;
+            o.stored_bytes += s.stored_bytes;
+            o.experts_held += s.experts_held;
+            o.avg_ms = o.batches > 0 ? total_ms / (double) o.batches : 0.0;
+            if (s.batches > 0) o.last_ms = s.last_ms;
+        }
+    }
+    return out;
 }
 
 std::vector<model::ModelSession::CardExperts> tier_cards(Tiers tiers) {

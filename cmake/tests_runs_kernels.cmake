@@ -257,6 +257,12 @@ if(Python3_Interpreter_FOUND)
                     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/flag_table_test.py
                             $<TARGET_FILE:flag_dump>)
     set_tests_properties(flag_table_test PROPERTIES TIMEOUT 60)
+    # --remote-peer: HOST:PORT is refused while parsing, with no model and no GPU; the console reads the
+    # peers' XPEER lines space-separated, so a malformed address never reaches the peers
+    basalt_cpu_test(NAME remote_peer_flag_test
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/remote_peer_flag_test.py
+                            $<TARGET_FILE:flag_dump>)
+    set_tests_properties(remote_peer_flag_test PROPERTIES TIMEOUT 60)
     # --gap-warnings: its value is consumed and checked while parsing, with no model and no GPU
     basalt_cpu_test(NAME gap_warnings_flag_test
                     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gap_warnings_flag_test.py

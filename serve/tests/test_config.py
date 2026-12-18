@@ -918,6 +918,17 @@ class Startup(unittest.TestCase):
             with self.assertRaises(ValueError):
                 engine_words("peer-reserve-mib", bad)
 
+    def test_remote_peer_single_and_list(self):
+        from serve.config import engine_words
+        self.assertEqual(engine_words("remote-peer", "192.168.1.50:19100"), ["--remote-peer", "192.168.1.50:19100"])
+        self.assertEqual(engine_words("remote-peer", ["192.168.1.50:19100"]), ["--remote-peer", "192.168.1.50:19100"])
+        self.assertEqual(engine_words("remote-peer", ["192.168.1.50:19100", "192.168.1.51:19100", "127.0.0.1:19100"]),
+                         ["--remote-peer", "192.168.1.50:19100", "--remote-peer", "192.168.1.51:19100",
+                          "--remote-peer", "127.0.0.1:19100"])
+        for bad in ([], True, False, [""], ["  "], [True], ["192.168.1.50:19100", 7]):
+            with self.assertRaises(ValueError):
+                engine_words("remote-peer", bad)
+
 
 if __name__ == "__main__":
     unittest.main()

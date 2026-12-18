@@ -57,7 +57,9 @@ def engine_value(flag: dict) -> dict:
         return {"type": ["boolean", "string", "number"]}
     if flag.get("form") == "list":   # one value, or a list the server joins with commas (serve/config.py engine_words)
         return {"anyOf": [SCALAR, {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1}]}
-    return {"enum": flag["choices"]} if flag.get("type") == "choice" else SCALAR
+    value = {"enum": flag["choices"]} if flag.get("type") == "choice" else SCALAR
+    # a repeatable flag (action "append"): one value, or a list of them, each its own occurrence on the command line
+    return {"anyOf": [SCALAR, {"type": "array", "items": SCALAR}]} if flag.get("action") == "append" else value
 
 
 def schema(table: dict) -> dict:

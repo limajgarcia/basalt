@@ -31,6 +31,7 @@
 #include "basalt/program/options.hpp"
 #include "basalt/program/ppl_gate.hpp"
 #include "basalt/program/tokenizer.hpp"
+#include "basalt/remote/client.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
@@ -227,6 +228,9 @@ public:
         (void) total; (void) homes; (void) routed;
         return false;
     }
+    /// The remote expert peers' telemetry (basalt/remote/client.hpp PeerStats): one entry per peer in the order they
+    /// were given, empty without remote peers. What the console's XPEER lines read, on the same cadence.
+    virtual std::vector<basalt::remote::PeerStats> remote_stats() { return {}; }
     /// Per card (CUDA ordinal): the experts it holds and the VRAM their slots take, the KV cache's VRAM (-1: not known), and
     /// the host-to-device bandwidth as the start measured it (0: not measured). Sent as
     /// `INFO cards=<bus id>/<expert slots>/<GB/s or ->/<expert MiB>/<KV MiB or ->;...` whenever it changes.

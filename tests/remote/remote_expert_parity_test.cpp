@@ -232,11 +232,27 @@ int run_case(const std::string& name, const std::vector<Expert>& ex, const Windo
         srv.join();
         return 1;
     }
+    // The peer's telemetry after the batch: alive, the batch counted with its rows and its time, the uploads held
+    int sbad = 0;
+    const std::vector<remote::PeerStats> st = client.stats();
+    const size_t total_rows = w.tok.size();
+    if (st.size() != 1 || !st[0].alive || st[0].batches == 0 || st[0].rows != total_rows || st[0].avg_ms <= 0 ||
+        st[0].last_ms <= 0 || st[0].experts_held != (int64_t) ex.size() || st[0].stored_bytes == 0 ||
+        (st[0].isa != "avx2" && st[0].isa != "avx512")) {
+        std::printf("FAIL %s: stats: peers %zu, alive %d, batches %llu, rows %llu of %zu, avg %.3f ms, last %.3f ms, "
+                    "held %lld, stored %llu, isa %s\n",
+                    name.c_str(), st.size(), st.empty() ? -1 : (int) st[0].alive,
+                    st.empty() ? 0ull : (unsigned long long) st[0].batches, st.empty() ? 0ull : (unsigned long long) st[0].rows,
+                    total_rows, st.empty() ? 0.0 : st[0].avg_ms, st.empty() ? 0.0 : st[0].last_ms,
+                    st.empty() ? 0ll : (long long) st[0].experts_held, st.empty() ? 0ull : (unsigned long long) st[0].stored_bytes,
+                    st.empty() ? "-" : st[0].isa.c_str());
+        ++sbad;
+    }
     client.close();
     server.stop();
     srv.join();
 
-    int bad = 0;
+    int bad = sbad;
     for (size_t j = 0; j < w.row.size() && bad < 5; ++j) {
         const float* a = rows_local.data() + (size_t) w.row[j] * H;
         const float* b = rows_remote.data() + (size_t) w.row[j] * H;
@@ -341,9 +357,24 @@ int run_multi_peer_case(const std::string& name, const std::vector<Expert>& ex, 
         cleanup();
         return 1;
     }
+    // Each peer's telemetry: its own share of the window counted against it, neither peer's rows in the other's
+    int sbad = 0;
+    const std::vector<remote::PeerStats> st = client.stats();
+    if (st.size() != 2 || !st[0].alive || !st[1].alive || st[0].batches != 1 || st[1].batches != 1 ||
+        st[0].rows != tok0.size() || st[1].rows != tok1.size() || st[0].avg_ms <= 0 || st[1].avg_ms <= 0 ||
+        st[0].experts_held != (int64_t) split_at || st[1].experts_held != (int64_t) (ex.size() - split_at)) {
+        std::printf("FAIL %s: stats: peers %zu, alive %d/%d, batches %llu/%llu, rows %llu (of %zu) / %llu (of %zu), "
+                    "held %lld/%lld\n",
+                    name.c_str(), st.size(), st.size() < 2 ? -1 : (int) st[0].alive, st.size() < 2 ? -1 : (int) st[1].alive,
+                    st.size() < 2 ? 0ull : (unsigned long long) st[0].batches, st.size() < 2 ? 0ull : (unsigned long long) st[1].batches,
+                    st.size() < 2 ? 0ull : (unsigned long long) st[0].rows, tok0.size(),
+                    st.size() < 2 ? 0ull : (unsigned long long) st[1].rows, tok1.size(),
+                    st.size() < 2 ? 0ll : (long long) st[0].experts_held, st.size() < 2 ? 0ll : (long long) st[1].experts_held);
+        ++sbad;
+    }
     cleanup();
 
-    int bad = 0;
+    int bad = sbad;
     for (size_t j = 0; j < w.row.size() && bad < 5; ++j) {
         const float* a = rows_local.data() + (size_t) w.row[j] * H;
         const float* b = rows_remote.data() + (size_t) w.row[j] * H;

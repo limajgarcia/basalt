@@ -263,6 +263,7 @@ class ServiceStatus:
                 "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
+                "remote_peers": console.remote_peers() if console is not None else [],
                 "started": int(self.started_at), "totals": totals,
                 "conversation": dict(getattr(self.engine, "conversation", None) or {}),
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],

@@ -5,9 +5,9 @@
 // pairs (a split model's tiers in model layer order). The map has kExpertMapCells cells (fewer pairs: one cell each),
 // and cell c holds the pairs [floor(c * T / cells), floor((c + 1) * T / cells)): a cell may span the end of one layer
 // and the start of the next. A cell's lookups are the sum of its pairs'. Its home is where its work costs: the slowest
-// tier that serves more than a quarter of the cell's lookups since the last map (Vram < Peer < Ram < File); a cell
-// nothing looked up takes the slowest tier that holds more than a quarter of its experts. (No tier above a quarter:
-// an even four-way split: the slowest tier that holds any.)
+// tier that serves more than a quarter of the cell's lookups since the last map (Vram < Peer < Ram < Remote < File); a
+// cell nothing looked up takes the slowest tier that holds more than a quarter of its experts. (No tier above a
+// quarter: an even five-way split: the slowest tier that holds any.)
 // Counting is an increment per looked-up pair, on the thread that looks them up, and only once the server has asked
 // for the map.
 //
@@ -22,7 +22,10 @@
 namespace basalt::core {
 
 /// Where an expert lives, as the map draws it.
-enum class ExpertHome : uint8_t { Vram = 0, Peer = 1, Ram = 2, File = 3 };
+enum class ExpertHome : uint8_t { Vram = 0, Peer = 1, Ram = 2, Remote = 3, File = 4 };
+
+/// How many homes there are: the map's per-tier arrays and digits run 0 .. kExpertHomeCount - 1.
+constexpr int kExpertHomeCount = 5;
 
 /// The cells every map has (the page draws a block of 36 x 16).
 constexpr int kExpertMapCells = 576;
@@ -38,14 +41,14 @@ inline int64_t expert_map_begin(int64_t total, int c) {
 
 /// The cell's home from its lookups and its experts per tier: the slowest tier above a quarter of the lookups, with
 /// none, above a quarter of the experts.
-inline uint8_t expert_map_home(const uint64_t look[4], const uint64_t held[4]) {
+inline uint8_t expert_map_home(const uint64_t look[kExpertHomeCount], const uint64_t held[kExpertHomeCount]) {
     uint64_t sl = 0, sh = 0;
-    for (int h = 0; h < 4; ++h) sl += look[h], sh += held[h];
+    for (int h = 0; h < kExpertHomeCount; ++h) sl += look[h], sh += held[h];
     const uint64_t* by = sl > 0 ? look : held;
     const uint64_t sum = sl > 0 ? sl : sh;
-    for (int h = 3; h >= 0; --h)
+    for (int h = kExpertHomeCount - 1; h >= 0; --h)
         if (by[h] * 4 > sum) return (uint8_t) h;
-    for (int h = 3; h >= 0; --h)
+    for (int h = kExpertHomeCount - 1; h >= 0; --h)
         if (by[h] > 0) return (uint8_t) h;
     return 0;
 }
@@ -59,9 +62,9 @@ inline void expert_map_build(const std::vector<uint8_t>& pair_home, const std::v
     homes.assign((size_t) cells, 0);
     routed.assign((size_t) cells, 0u);
     for (int c = 0; c < cells; ++c) {
-        uint64_t look[4] = {0, 0, 0, 0}, held[4] = {0, 0, 0, 0}, sum = 0;
+        uint64_t look[kExpertHomeCount] = {}, held[kExpertHomeCount] = {}, sum = 0;
         for (int64_t p = expert_map_begin(total, c); p < expert_map_begin(total, c + 1); ++p) {
-            const int h = std::min<int>(pair_home[(size_t) p], 3);
+            const int h = std::min<int>(pair_home[(size_t) p], kExpertHomeCount - 1);
             const uint64_t n = (size_t) p < lookups.size() ? lookups[(size_t) p] : 0;
             ++held[h];
             look[h] += n;
@@ -86,15 +89,15 @@ inline void weight_map_build(const std::vector<uint64_t>& bytes, const std::vect
     uint64_t part_end = bytes.empty() ? 0 : bytes[0];   // the end offset of `part`
     for (int c = 0; c < cells; ++c) {
         const uint64_t lo = (uint64_t) c * B / cells, hi = (uint64_t) (c + 1) * B / cells;   // 576 x the bytes fits 64 bits
-        uint64_t n[4] = {0, 0, 0, 0}, at = lo;
+        uint64_t n[kExpertHomeCount] = {}, at = lo;
         while (at < hi) {
             while (part_end <= at && part + 1 < bytes.size()) part_end += bytes[++part];
             const uint64_t take = std::min(hi, part_end) - at;
-            n[std::min<int>(part < home.size() ? home[part] : 0, 3)] += take;
+            n[std::min<int>(part < home.size() ? home[part] : 0, kExpertHomeCount - 1)] += take;
             at += take;
         }
         int best = 0;
-        for (int h = 1; h < 4; ++h)
+        for (int h = 1; h < kExpertHomeCount; ++h)
             if (n[h] >= n[best]) best = h;
         homes[(size_t) c] = (uint8_t) best;
     }

@@ -1,10 +1,11 @@
-"""The engine's console lines (XSLOT, XMAP, INFO cards= and cpu_l3=) and what /slots and /metrics show of them."""
+"""The engine's console lines (XSLOT, XMAP, XPEER, INFO cards= and cpu_l3=) and what /slots and /metrics show of
+them."""
 import threading
 import unittest
 from pathlib import Path
 
-from serve.engine.console import (ConsoleLines, engine_facts, hardware_view, parse_cards, parse_l3, parse_xgap,
-                                  parse_xmap, parse_xslot)
+from serve.engine.console import (STALE_S, ConsoleLines, engine_facts, hardware_view, parse_cards, parse_l3,
+                                  parse_xgap, parse_xmap, parse_xpeer, parse_xslot)
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.service import Service
@@ -29,13 +30,77 @@ class Lines(unittest.TestCase):
     def test_parse(self):
         self.assertEqual(parse_xslot("XSLOT 2 10 25 80 100 20 3 9/10,5/9,1/4"),
                          (2, {"windows": 10, "tokens": 25, "hits": 80, "lookups": 100, "offloaded": 20, "files": 3,
-                              "accept": [(9, 10), (5, 9), (1, 4)]}))
+                              "remote": 0, "accept": [(9, 10), (5, 9), (1, 4)]}))
         self.assertEqual(parse_xslot("XSLOT 0 3 3 0 0 0 0 -")[1]["accept"], [])
         self.assertIsNone(parse_xslot("XSLOT 0 x"))
+        self.assertEqual(parse_xslot("XSLOT 2 10 25 80 100 20 3 7 9/10,5/9"),      # remote between files and drafts
+                         (2, {"windows": 10, "tokens": 25, "hits": 80, "lookups": 100, "offloaded": 20, "files": 3,
+                              "remote": 7, "accept": [(9, 10), (5, 9)]}))
+        self.assertEqual(parse_xslot("XSLOT 0 3 3 0 0 0 0 0 -")[1]["accept"], [])
+        self.assertIsNone(parse_xslot("XSLOT 0 1 x 0 0 0 0 -"))
         self.assertEqual(parse_xmap("XMAP experts 20480 0123 4,0,1,2"), ("experts", 20480, [0, 1, 2, 3], [4, 0, 1, 2]))
         self.assertIsNone(parse_xmap("XMAP experts 20480 012 4,0"))
         self.assertEqual(parse_xmap("XMAP weights 900 0012 0,0,0,0"), ("weights", 900, [0, 0, 1, 2], [0, 0, 0, 0]))
         self.assertIsNone(parse_xmap("XMAP 20480 0123 4,0,1,2"))             # no kind: not a line of this engine                 # one count per sampled expert
+        self.assertEqual(parse_xmap("XMAP experts 5 01234 1,0,1,2,3"),       # 3 remote, 4 file: the five homes
+                         ("experts", 5, [0, 1, 2, 3, 4], [1, 0, 1, 2, 3]))
+        self.assertEqual(parse_xmap("XMAP weights 5 44444 0,0,0,0,0")[1:], (5, [4] * 5, [0] * 5))
+
+    def test_xpeer_parsing(self):
+        line = "XPEER 0 192.168.1.50:19100 1 avx2 4 17179869184 8589934592 1200 0.35 40 1178 6.20 5.90"
+        self.assertEqual(parse_xpeer(line),
+                         {"idx": 0, "address": "192.168.1.50:19100", "alive": True, "isa": "avx2", "workers": 4,
+                          "avail_bytes": 17179869184, "stored_bytes": 8589934592, "experts_held": 1200,
+                          "rtt_ms": 0.35, "batches": 40, "rows": 1178, "avg_ms": 6.2, "last_ms": 5.9})
+        idle = parse_xpeer("XPEER 1 127.0.0.1:19100 1 neon 8 8000000000 0 0 - 0 0 - -")   # no batch yet: no times
+        self.assertEqual((idle["alive"], idle["rtt_ms"], idle["avg_ms"], idle["last_ms"]), (True, None, None, None))
+        dead = parse_xpeer("XPEER 2 10.0.0.9:19100 0 scalar 2 4000000000 100000000 10 - 3 50 4.00 9.00")
+        self.assertFalse(dead["alive"])
+        self.assertIsNone(parse_xpeer("XPEER 0 10.0.0.1:19100 2 avx2 4 0 0 0 - 0 0 - -"))     # alive neither 0 nor 1
+        self.assertIsNone(parse_xpeer("XPEER 0 10.0.0.1:19100 1 avx512x 4 0 0 0 - 0 0 - -"))  # an unknown isa
+        self.assertIsNone(parse_xpeer("XPEER 0 10.0.0.1:19100 1 avx2 x 0 0 0 - 0 0 - -"))     # a field that is not one
+        self.assertIsNone(parse_xpeer("XSLOT 0 1 1 0 0 0 0 -"))                             # not a line of this kind
+
+    def test_remote_peers_rate_share_and_cleanup(self):
+        clk = Clock()
+        c = ConsoleLines(clock=clk)
+        self.assertEqual(c.remote_peers(), [])
+        self.assertTrue(c.feed("XPEER 0 10.0.0.1:19100 1 avx512 8 16000000000 8000000000 900 0.4 10 500 5.00 4.50"))
+        self.assertTrue(c.feed("XPEER 1 10.0.0.2:19100 1 neon 4 8000000000 4000000000 400 - 0 0 - -"))
+        self.assertEqual(c.remote_peers()[0]["rows_s"], 0.0)                    # one line: no rate yet
+        clk.t += 1.0
+        c.feed("XPEER 0 10.0.0.1:19100 1 avx512 8 16000000000 9000000000 1000 0.4 20 900 5.20 6.00")
+        c.feed("XPEER 1 10.0.0.2:19100 1 neon 4 8000000000 4000000000 400 - 5 100 4.00 3.80")
+        peers = c.remote_peers()
+        self.assertEqual([p["address"] for p in peers], ["10.0.0.1:19100", "10.0.0.2:19100"])   # by index
+        self.assertEqual((peers[0]["rows"], peers[0]["rows_s"], peers[0]["pct"]), (900, 400.0, 90.0))
+        self.assertEqual((peers[1]["rows"], peers[1]["rows_s"], peers[1]["pct"]), (100, 100.0, 10.0))
+        self.assertIsNone(peers[1]["rtt_ms"])
+        self.assertEqual((peers[1]["batches"], peers[1]["avg_ms"], peers[1]["last_ms"]), (5, 4.0, 3.8))
+        clk.t += STALE_S + 0.1                                          # both stopped sending: they are gone
+        c.feed("XMAP experts 4 0123 1,0,0,0")
+        self.assertEqual(c.remote_peers(), [])
+
+    def test_remote_peers_rows_below_the_first_sample_read_no_rate(self):
+        clk = Clock()
+        c = ConsoleLines(clock=clk)
+        c.feed("XPEER 0 10.0.0.1:19100 1 avx2 4 0 0 0 0.1 9 500 5.00 4.00")
+        clk.t += 1.0
+        c.feed("XPEER 0 10.0.0.1:19100 1 avx2 4 0 0 0 0.1 1 20 5.00 4.00")     # the peer restarted: fewer rows
+        self.assertEqual(c.remote_peers()[0]["rows_s"], 0.0)
+
+    def test_remote_lookups_reach_the_slot_figures_and_totals(self):
+        clk = Clock()
+        c = ConsoleLines(clock=clk)
+        c.feed("XSLOT 0 10 30 60 90 10 0 5 8/10,4/8")                # 5 lookups served by remote peers
+        clk.t += 1.0
+        c.feed("XSLOT 0 20 60 120 180 20 0 12 16/20,8/16")
+        hit = c.slot(0)["hit"]
+        # lookups already counts the remote share: routed = 180 + 20 = 200, and the four shares partition it
+        self.assertEqual((hit["remote"], hit["remote_s"]), (round(12 / 200, 3), 7))
+        self.assertEqual((hit["vram"], hit["peer"], hit["cpu"]), (0.6, 0.1, 0.24))
+        self.assertEqual(c.prom_totals()["expert_lookups"],
+                         {"vram": 120, "peer": 20, "ram": 48, "remote": 12, "ssd": 0})
 
     def test_a_slots_acceptance_split_and_rates(self):
         clk = Clock()
@@ -47,7 +112,8 @@ class Lines(unittest.TestCase):
         c.feed("XSLOT 0 20 60 120 180 20 0 16/20,8/16")
         v = c.slot(0)
         self.assertEqual(v["accept_pos"], [0.8, 0.5])
-        self.assertEqual(v["hit"], {"vram": 0.6, "peer": 0.1, "cpu": 0.3, "lookups_s": 100, "peer_s": 10, "ram_s": 30})
+        self.assertEqual(v["hit"], {"vram": 0.6, "peer": 0.1, "cpu": 0.3, "remote": 0.0, "lookups_s": 100,
+                                    "peer_s": 10, "ram_s": 30, "remote_s": 0})
         self.assertEqual(v["accept_hist"][-1], 3.0)                           # 30 tokens over 10 windows this second
         self.assertEqual(len(v["accept_hist"]), 60)
         clk.t += 5.0                                                          # its windows stopped: no rate
@@ -234,6 +300,7 @@ class Served(unittest.TestCase):
         eng.console = ConsoleLines()
         eng.console.feed("XSLOT 0 10 30 60 90 10 0 8/10")
         eng.console.feed("XMAP experts 4 0122 1,0,0,3")
+        eng.console.feed("XPEER 0 127.0.0.1:19100 1 avx2 4 8000000000 4000000000 500 0.3 10 300 5.00 4.00")
         svc = Service(eng, tok, ChatTemplate.from_file(TEMPLATE))
         row = svc.slot_table()[0][0]
         for k in ("started", "path", "prompt_ms"):
@@ -241,6 +308,10 @@ class Served(unittest.TestCase):
         self.assertEqual(row["accept_pos"], [0.8])
         self.assertEqual(row["hit"]["vram"], 0.6)
         self.assertEqual(svc.metrics()["experts_map"]["tier"], [0, 1, 2, 2])
+        peers = svc.metrics()["remote_peers"]
+        self.assertEqual(len(peers), 1)
+        self.assertEqual((peers[0]["address"], peers[0]["isa"], peers[0]["alive"], peers[0]["rows"],
+                          peers[0]["rows_s"], peers[0]["pct"]), ("127.0.0.1:19100", "avx2", True, 300, 0.0, 100.0))
 
     def test_a_running_slot_shows_its_start_path_and_read_time(self):
         tok = ByteTokenizer()

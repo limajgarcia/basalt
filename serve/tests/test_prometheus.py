@@ -499,6 +499,28 @@ class SpillAndTelemetry(unittest.TestCase):
         self.assertNotIn("basalt_expert_lookups_total", t2)
         self.assertNotIn("basalt_draft_position_", t2)
 
+    def test_remote_peer_metrics(self):
+        peers = [
+            {"address": "10.0.0.1:19100", "isa": "avx2", "alive": True, "workers": 4, "avail_bytes": 16000000000,
+             "stored_bytes": 4000000000, "experts_held": 500, "rtt_ms": 0.3, "avg_ms": 6.2, "last_ms": 5.0,
+             "batches": 40, "rows": 1178, "rows_s": 130.5, "pct": 90.0},
+            {"address": "10.0.0.2:19100", "isa": "neon", "alive": False, "workers": 8, "avail_bytes": 8000000000,
+             "stored_bytes": 0, "experts_held": 0, "rtt_ms": None, "avg_ms": None, "last_ms": None,
+             "batches": 0, "rows": 0, "rows_s": 0.0, "pct": 0.0}]
+        m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {},
+             "remote_peers": peers}
+        text = render_prometheus([(m, PromStats().snapshot())])
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_remote_peer_alive{model_name="M",address="10.0.0.1:19100"} 1', text)
+        self.assertIn('basalt_remote_peer_alive{model_name="M",address="10.0.0.2:19100"} 0', text)
+        self.assertIn('basalt_remote_peer_stored_bytes{model_name="M",address="10.0.0.1:19100"} 4000000000', text)
+        self.assertIn('basalt_remote_peer_rows_total{model_name="M",address="10.0.0.1:19100"} 1178', text)
+        self.assertIn('basalt_remote_peer_avg_batch_ms{model_name="M",address="10.0.0.1:19100"} 6.2', text)
+        self.assertNotIn('basalt_remote_peer_avg_batch_ms{model_name="M",address="10.0.0.2:19100"}', text)
+        # No peers configured: none of these families
+        m2 = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {}}
+        self.assertNotIn("basalt_remote_peer", render_prometheus([(m2, PromStats().snapshot())]))
+
     def test_memory_breakdown_and_multi_model_unloaded_first(self):
         p = PromStats().snapshot()
         unloaded_a = {
@@ -559,8 +581,8 @@ class SpillAndTelemetry(unittest.TestCase):
         cl.feed("XSLOT 1 2 5 60 80 15 3 2/2,1/2,1/2")
         got = cl.prom_totals()
         # Total across runs: hits=200+40+60=300, lookups=250+50+80=380, offloaded=30+5+15=50, files=15+2+3=20
-        # ram = (380 - 300) - 20 = 60
-        self.assertEqual(got["expert_lookups"], {"vram": 300, "peer": 50, "ram": 60, "ssd": 20})
+        # ram = (380 - 300) - 20 = 60; no line counts lookups remote peers served
+        self.assertEqual(got["expert_lookups"], {"vram": 300, "peer": 50, "ram": 60, "remote": 0, "ssd": 20})
         self.assertEqual(got["accept_pos"], [(7, 8), (3, 8), (1, 2)])
 
     def test_telemetry_disk_handles_none_counters(self):

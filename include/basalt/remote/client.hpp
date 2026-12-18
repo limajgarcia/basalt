@@ -30,6 +30,23 @@ struct UploadBlob {
     std::vector<uint8_t> blob;
 };
 
+/// One peer's telemetry, a thread-safe snapshot for the console's XPEER line and the server's figures: what the
+/// handshake said about it, what it holds, and what its batches have done.
+struct PeerStats {
+    std::string address;
+    std::string isa;             ///< "avx512", "avx2", "neon" or "scalar": the highest set isa_flags bit, or none
+    bool alive = false;
+    int64_t workers = 0;
+    uint64_t avail_bytes = 0;    ///< the RAM budget the handshake announced
+    uint64_t stored_bytes = 0;   ///< the blob bytes uploaded to it
+    int64_t experts_held = 0;    ///< the blobs uploaded to it
+    double rtt_ms = 0;           ///< the start's ping round trip, 0 when it was never measured
+    double avg_ms = 0;           ///< total_batch_us / batches, 0 without a batch
+    double last_ms = 0;          ///< the last batch's round trip, 0 without one
+    uint64_t batches = 0;        ///< the EVAL_BATCHes it served
+    uint64_t rows = 0;           ///< the result rows it scattered
+};
+
 /// One layer's share in flight: the framed message to send and, per output row, where the row it comes back in
 /// lands on the host.
 struct Batch {
@@ -67,6 +84,9 @@ public:
     uint64_t avail_ram(size_t p) const { return peers_[(size_t) p]->avail_ram; }
     int n_workers(size_t p) const { return peers_[(size_t) p]->n_workers; }
     double rtt_ms(size_t p) const { return peers_[(size_t) p]->rtt_ms; }
+    /// Every peer's telemetry, one PeerStats per peer in the order they were given: safe from any thread while
+    /// batches run (the counters are atomic; the rest the start wrote before the I/O threads began).
+    std::vector<PeerStats> stats() const;
 
     /// Sends one expert's blob to peer `p` on the calling thread (the start's uploads run before any batch, at
     /// the network's pace); false, with why, when `p` is done for or the send fails.
@@ -100,8 +120,14 @@ private:
         uint64_t avail_ram = 0;
         int n_workers = 0;
         double rtt_ms = 0;
+        uint32_t isa_flags = 0;    ///< the HELLO_ACK's isa_flags: what its CPUs compute with
         size_t uploads_sent = 0;   ///< blobs handed to queue_upload for this peer
-        // decode
+        uint64_t uploaded_bytes = 0;   ///< the blob bytes queue_upload sent to this peer
+        // decode: the I/O thread's serve_batch counts them, stats() reads them from any thread
+        std::atomic<uint64_t> batches_done{0};
+        std::atomic<uint64_t> rows_done{0};
+        std::atomic<uint64_t> total_batch_us{0};   ///< the batches' round trips summed, in microseconds
+        std::atomic<uint64_t> last_batch_us{0};    ///< the last batch's round trip, in microseconds
         std::unique_ptr<Batch> batch;
     };
 

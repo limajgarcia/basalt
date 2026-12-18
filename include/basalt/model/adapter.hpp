@@ -20,6 +20,7 @@
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
+#include "basalt/remote/client.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -439,10 +440,13 @@ public:
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
     virtual int64_t disk_row_cells() const { return 1; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
-    /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
-    /// read from the file.
-    struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0; };
+    /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups` read from the file,
+    /// `remote` those a remote expert peer computed.
+    struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0, remote = 0; };
     virtual ExpertCounts expert_counts() const { return {}; }
+    /// The remote expert peers' telemetry (remote/client.hpp PeerStats), one entry per peer in the order the peers
+    /// were given; empty without remote peers. What the console's XPEER lines read.
+    virtual std::vector<remote::PeerStats> remote_stats() const { return {}; }
     /// The experts each GPU holds now (CUDA ordinal, slots, their VRAM bytes); empty without routed experts.
     struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
     virtual std::vector<CardExperts> experts_by_card() const { return {}; }

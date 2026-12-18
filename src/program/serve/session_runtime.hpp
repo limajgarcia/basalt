@@ -103,6 +103,9 @@ public:
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         return sessions_[0]->weight_map(total, homes, routed);
     }
+    std::vector<basalt::remote::PeerStats> remote_stats() override {
+        return sessions_[0]->remote_stats();
+    }
     // session_write.cpp
     std::vector<CardFacts> card_facts() override;
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,

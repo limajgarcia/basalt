@@ -86,8 +86,8 @@ function drawHero(live, hist, reqs, best, slots, total) {
    split drawn as cells: one cell per 1/N of the lookups, in tier order, static until the next request. A dense model's weights
    are drawn the same way, by bytes. With a map, each cell is a slice of the model's (layer, expert) pairs, 576 of them: colour for the slowest tier serving over a
    quarter of its lookups, a light outline for a lookup off the GPUs in the last second; the heat drawn over it is the routing. Cells change only when the data does. ---- */
-const T_VRAM = "var(--t-vram)", T_PEER = "var(--t-peer)", T_CPU = "var(--t-cpu)", T_SSD = "var(--warn)";
-const TIERS = ["t0", "t1", "t2", "t3"], SPLIT_CELLS = 640;
+const T_VRAM = "var(--t-vram)", T_PEER = "var(--t-peer)", T_CPU = "var(--t-cpu)", T_REMOTE = "var(--t-remote)", T_SSD = "var(--warn)";
+const TIERS = ["t0", "t1", "t2", "t4", "t3"], SPLIT_CELLS = 640;   // the engine's ExpertHome order: VRAM, Peer, Ram, Remote, File
 let mapKey = "", easeSeq = 0;
 const MAP_CELLS = 576;   // the engine's map: every model's experts (or a dense model's weights) over 576 cells
 const MAP_SHAPES = [72, 64, 48, 36, 32, 24, 18, 16, 12];   // column counts that make a full block of 576
@@ -320,15 +320,19 @@ function drawExperts(eng, r, peers) {
   // the warning only while experts are read from the SSD. Every expert in VRAM: no lookup ledger exists, and the split is all VRAM
   const resident = !eng.spill && num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 && eng.expert_slots >= eng.expert_total;
   const peer = r && num(r.pcie_share) ? r.pcie_share : null, hit = resident ? 1 : r && num(r.hit_rate) ? r.hit_rate : null;
+  // the remote share lives in the slot's live hit dict (the history rows carry no remote figure); the badge counts the peers M.remote_peers lists
+  const sl = r && r.slot != null ? (M?.slots || []).find(s => s.id === r.slot) : null;
+  const rem = sl && sl.hit && num(sl.hit.remote) ? sl.hit.remote : null, nPeers = (M?.remote_peers || []).length;
   const spill = eng.spill, ssd = spill ? (r && num(r.ssd_share) ? r.ssd_share : hit == null ? null : 0) : 0;
-  const tiers = [["VRAM", T_VRAM, hit == null ? null : hit * (1 - (peer || 0)), "t0"]];
+  const tiers = [["VRAM", T_VRAM, hit == null ? null : hit * (1 - (peer || 0) - (rem || 0)), "t0"]];
   if (peer != null) tiers.push([peers > 1 ? BTI18N.t('experts.peerCards', { n: peers }) : peers === 1 ? BTI18N.t('experts.peerCard') : BTI18N.t('experts.overPcie'), T_PEER, peer, "t1"]);
-  tiers.push(["CPU", T_CPU, hit == null ? null : Math.max(0, (1 - hit) * (1 - (peer || 0)) - (ssd || 0)), "t2"]);
+  tiers.push(["CPU", T_CPU, hit == null ? null : Math.max(0, (1 - hit) * (1 - (peer || 0) - (rem || 0)) - (ssd || 0)), "t2"]);
+  if (nPeers || (rem != null && rem > 0)) tiers.push([BTI18N.t('experts.remote'), T_REMOTE, rem, "t4"]);
   if (spill) tiers.push(["SSD", T_SSD, ssd, "t3"]);
   $(".exp").classList.toggle("spill", !!spill);
   const held = num(eng.expert_slots) && num(eng.expert_total) ? BTI18N.t('experts.heldLine', { slots: fmt(Math.min(eng.expert_slots, eng.expert_total)), total: fmt(eng.expert_total) }) : "";
   $("#exp-leg").title = [spill ? BTI18N.t('experts.ssdInUse') : resident ? BTI18N.t('experts.allInVram') : BTI18N.t('experts.whereLastRequestLookupsServed'), held].filter(Boolean).join("\n");
-  legend(tiers, !!M.experts_map, x => `${(x * 100).toFixed(1)}%`, "", "");
+  legend(tiers, !!M.experts_map, x => `${(x * 100).toFixed(1)}%`, "", nPeers ? BTI18N.t('peers.nPeers', { n: fmt(nPeers) }) : "");
   const map = M.experts_map;
   const gb = spill ? (spill.bytes / 1024 ** 3).toFixed(1) : "";
   html($("#exp-key"), spill ? `<span class="warn"><b>${esc(BTI18N.t('experts.ssdLine', { n: spill.experts, gib: gb }))}</b></span>`
@@ -384,11 +388,15 @@ const onKey = e => {
 $("#ticker").addEventListener("click", () => setTab("logs"));
 function drawTabs(live, reqs, slots, total, G) {
   const n = live.queued || 0, active = slots.filter(s => s.is_processing).length;
+  const nPeers = (M?.remote_peers || []).length;
+  // the hardware tab's badge: the GPU count, plus how many remote peers are connected
+  const hwBadge = [G.length ? BTI18N.t(G.length === 1 ? 'tabs.gpuOne' : 'tabs.gpus', { n: G.length }) : "",
+    nPeers ? BTI18N.t('tabs.remote', { n: fmt(nPeers) }) : ""].filter(Boolean).join(" · ");
   // while a slot runs, busy over all; otherwise the slot count, in grey
   const T = [["req", BTI18N.t('tabs.requests'), n ? BTI18N.t('tabs.queuedBadge', { n }) : reqs.length ? String(reqs.length) : "", n ? "hot" : ""],
     ["stats", BTI18N.t('tabs.stats'), "", ""],
     ["slots", BTI18N.t('tabs.slots'), active ? (total > 1 ? BTI18N.t('tabs.activeOf', { active, total }) : BTI18N.t('tabs.oneActive')) : total > 1 ? "" : BTI18N.t('tabs.oneSlot'), active ? "hot" : ""],
-    ["hw", BTI18N.t('tabs.hardware'), G.length ? BTI18N.t(G.length === 1 ? 'tabs.gpuOne' : 'tabs.gpus', { n: G.length }) : "", ""],
+    ["hw", BTI18N.t('tabs.hardware'), hwBadge, ""],
     ["logs", BTI18N.t('tabs.logs'), warnCount ? BTI18N.t('tabs.warnBadge', { n: warnCount }) : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""]];
   html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
     + `<span>${esc(t[1])}</span>${t[2] ? `<em class="${t[3]}">${esc(t[2])}</em>` : ""}</button>`).join(""));
@@ -530,7 +538,26 @@ function drawHw(hw, st, hist, eng) {
       when(bw, [esc(BTI18N.t('hardware.ramBandwidth')), `${bw} <span class="u">GB/s</span>`]), held ? [esc(BTI18N.t('hardware.expertsInVram')), held, BTI18N.t('hardware.expertsHeldInVram')] : null, [esc(BTI18N.t('hardware.uptime')), esc(uptime())],
       [esc(BTI18N.t('hardware.driver')), st.driver ? `${esc(st.driver)} <span class="u">CUDA ${esc(st.cuda || "-")}</span>` : "-"],
       eng.version ? ["Basalt", `${esc(eng.version)}${commit ? ` <span class="u">${esc(commit)}</span>` : ""}`] : null]);
-  html($("#p-hw"), `<div class="hw"><div class="hw-g">${gpus}</div><div class="hw-s">${sys}</div></div>`);
+  // Remote Peers: one row per connected device (M.remote_peers); the block stays hidden while none is configured or connected
+  const ISA = { avx512: "AVX-512", avx2: "AVX2", neon: "NEON" };
+  const peerRow = p => {
+    const on = !!p.alive, batch = p.batches ? (num(p.avg_ms) ? p.avg_ms : p.last_ms) : null;
+    const lat = [num(p.rtt_ms) ? BTI18N.t('peers.rttLine', { rtt: fmt(p.rtt_ms, 2) }) : "",
+      num(batch) ? BTI18N.t('peers.batchLine', { ms: fmt(batch, 1) }) : ""].filter(Boolean).join(" · ") || "-";
+    return `<div class="t">${esc(p.address)} · ${esc(ISA[p.isa] || p.isa || "scalar")}</div>`
+      + `<div class="c"><i class="dot${on ? "" : " off"}"></i> ${esc(on ? BTI18N.t('peers.online') : BTI18N.t('peers.offline'))}</div>`
+      + `<div class="c">${fmt(p.workers)} <span class="u">${esc(BTI18N.t('peers.threads'))}</span></div>`
+      + `<div class="c">${esc(BTI18N.t('peers.memLine', { stored: gib(p.stored_bytes), avail: gib(p.avail_bytes), experts: fmt(p.experts_held) }))}`
+      + `${num(p.avail_bytes) && p.avail_bytes > 0 ? bar(p.stored_bytes / p.avail_bytes) : ""}</div>`
+      + `<div class="c">${esc(lat)}</div>`
+      + `<div class="c">${esc(BTI18N.t('peers.decodeLine', { rows: fmt(p.rows), pct: fmt(p.pct || 0, 1), rate: fmt(p.rows_s) }))}</div>`;
+  };
+  const peers = M?.remote_peers || [];
+  const rp = peers.length ? `<div class="blk rp"><h4>${esc(BTI18N.t('peers.title'))} <span>${esc(BTI18N.t('peers.nPeers', { n: fmt(peers.length) }))}</span></h4>`
+    + `<div class="sb-tbl"><div class="h l">${esc(BTI18N.t('peers.thDevice'))}</div><div class="h">${esc(BTI18N.t('peers.thStatus'))}</div><div class="h">${esc(BTI18N.t('peers.thWorkers'))}</div>`
+    + `<div class="h">${esc(BTI18N.t('peers.thMemory'))}</div><div class="h">${esc(BTI18N.t('peers.thLatency'))}</div><div class="h">${esc(BTI18N.t('peers.thDecode'))}</div>`
+    + peers.map(peerRow).join("") + `</div></div>` : "";
+  html($("#p-hw"), `<div class="hw"><div class="hw-g">${gpus}</div><div class="hw-s">${sys}</div>${rp}</div>`);
 }
 
 /* ---- the no-model screen saver: a field of basalt column tops seen from above, on its own. A soft band of light crosses it every ~40 s,

@@ -1,6 +1,7 @@
 // include/basalt/platform/socket.hpp - one TCP connection, the Winsock and POSIX spellings living here so the
-// engine above it never names an OS. The remote expert peers (basalt/remote) are the only users: a persistent
-// connection per peer, TCP_NODELAY on it, and whole-message reads and writes with timeouts.
+// engine above it never names an OS. The remote expert peers (basalt/remote) are its main users: a persistent
+// connection per peer, TCP_NODELAY on it, and whole-message reads and writes with timeouts; the CLI also checks
+// a --remote-peer address with split_address() below.
 #pragma once
 
 #include <cstddef>
@@ -48,5 +49,11 @@ private:
     bool broken_ = false;
     int send_ms_ = 0, recv_ms_ = 0;
 };
+
+/// Splits a "HOST:PORT" address the way connect() and listen() read it: the last colon separates, "[…]" brackets
+/// an IPv6 host, and the port is one to five digits no greater than 65535. False when that shape is wrong; an
+/// empty host is loopback to connect(), and port 0 asks the OS for one at listen(). The CLI checks a
+/// --remote-peer address with it, so a malformed one fails at startup instead of as a peer never seen.
+bool split_address(const std::string& host_port, std::string& host, uint16_t& port);
 
 }  // namespace basalt::platform

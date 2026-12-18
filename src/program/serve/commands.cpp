@@ -144,6 +144,8 @@ void Runtime::stats_tick(bool force) {
     std::vector<uint32_t> routed;
     if (expert_map(total, homes, routed)) out += ConsoleStats::map_line("experts", total, homes, routed);
     else if (weight_map(total, homes, routed)) out += ConsoleStats::map_line("weights", total, homes, routed);
+    const std::vector<basalt::remote::PeerStats> peers = remote_stats();
+    for (size_t i = 0; i < peers.size(); ++i) out += ConsoleStats::peer_line((int) i, peers[i]);
     std::string cards;
     for (const CardFacts& c : card_facts()) {
         char bus[32] = {}, gbps[32] = "-";
@@ -252,7 +254,16 @@ Flow Runtime::dispatch() {
             const BusyScope busy_scope("expire idle");
             expire_idle_conversations();
         }
-        if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+        // a connected remote peer's XPEER lines are the dashboard's live card: while one is connected the wait
+        // wakes now and then to emit them, or between two requests the server's figures would read the peer as
+        // gone (the server drops a peer that has said nothing for a moment)
+        const bool beat = !asleep && !remote_stats().empty();
+        while (!got) {
+            const int r = next_idle_line(beat ? 1000 : -1);
+            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            if ((got = r == 1 || try_next_line(line))) break;
+            if (beat) stats_tick(false);   // the wait timed out: the peers' lines go out at the stats' own pace
+        }
     }
     finish_park_prefault(true);
     // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
