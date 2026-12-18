@@ -80,7 +80,7 @@ NODE = shutil.which("node")
 # app.js run in node over a stub DOM, returning what its pane builders draw for the inputs on stdin
 HARNESS = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
 const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 const el = () => new Proxy(function () {}, {
   get: (t, k) => k === "classList" ? { toggle() {}, add() {}, remove() {} } : ["style", "dataset"].includes(k) ? {}
@@ -302,7 +302,7 @@ class LoadControls(unittest.TestCase):
     def test_asleep_and_parked_models(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
 const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 function makeEl(tag = "div") {
   const classes = new Set(), attrs = {};
@@ -525,7 +525,7 @@ class LogStreamAndLevels(unittest.TestCase):
     def test_empty_log_frames_and_err_level_handling(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder, TextEncoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
 const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 function makeEl(tag = "div") {
   const classes = new Set();
@@ -703,7 +703,7 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
             self.skipTest("needs node")
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
 const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 const els = new Map();
 const makeEl = () => {
@@ -842,7 +842,7 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
 
 REMOTE_HARNESS = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
 const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 // the page's elements, each one remembering what the drawing writes into it
 const made = new Map();
